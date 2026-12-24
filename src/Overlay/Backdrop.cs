@@ -370,7 +370,7 @@ partial class Arc
                 if(!paperWake.WaitOne(200))continue;
                 if(!running)break;
                 var job=paperGoal;
-                if(job==null || irisFrames==null || job.Host!=activeTargetHwnd)continue;
+                if(animationsPaused||job==null || irisFrames==null || job.Host!=activeTargetHwnd)continue;
                 int width=job.Area.Width;
                 if(width<=0||width>MaxPaperWidth)continue;
                 bool ok=false;
@@ -414,6 +414,7 @@ partial class Arc
                     if(job.Rays||job.Moon)Interlocked.Exchange(ref rayWorkerUs,(long)((Clock.Elapsed.TotalMilliseconds-started)*1000));
                     paperFault=bg>=0?0:3;
                     lock(paperLock){
+                        if(animationsPaused||paperGoal==null)continue;
                         paperReady=new PaperResult{Job=job,Pixels=outp,Coverage=mask.allowed*100/count};
                     }
                 }catch{paperFault=4;paperReady=null;}
@@ -461,6 +462,9 @@ partial class Arc
             lastPaperPaint=null;
             return;
         }
+        // A changed split layout may have invalidated the old mask mid-fade.
+        // Prepare the replacement now, but reveal its first frame on the way in.
+        if(switchMidpoint!=0&&!irisPane.Visible)return;
         if(lastPaperPaint==img&&irisPane.Visible)return;
         lock(paperLock){
             if(img!=paperReady)return;

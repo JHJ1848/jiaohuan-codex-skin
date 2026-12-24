@@ -129,7 +129,7 @@ partial class Arc
                 bool run = row.Current ? busy : row.Working;
                 if (!run && !row.Current && row.Recency <= 0) continue;
                 PaintEdge(g,segPen,b,scale,row,run);
-                if (run && SidebarMotionEnabled()){
+                if (run && !animationsPaused && SidebarMotionEnabled()){
                     int seed=row.Key==null?(int)row.When:row.Key.GetHashCode();
                     SidePulse(g,b,scale,t,seed);
                     if(Fx.Bolt.On)DrawSidebarFork(g,b,scale,t*Fx.Side.Speed,seed);

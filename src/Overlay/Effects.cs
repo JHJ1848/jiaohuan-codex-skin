@@ -597,6 +597,12 @@ partial class Arc
         }
         void UpdateScore(){
             if(railPage)ReadRailStats();
+            if(animationsPaused){
+                if(cost.Text!="全局动画已暂停"){
+                    cost.ForeColor=muted;cost.Text="全局动画已暂停";cost.Invalidate();
+                }
+                return;
+            }
             bool work=host.live!=null&&host.live.Busy;
             int value=draft.Score(false,work,Clock.ElapsedMilliseconds-LastArcMs()<860);
             string next=String.Format("预估 {0} {1}   /   峰值 {2}",value<30?"低":value<60?"中":"高",value,draft.Score(true,true,true));

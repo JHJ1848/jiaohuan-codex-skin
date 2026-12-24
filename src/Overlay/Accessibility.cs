@@ -109,9 +109,11 @@ partial class Arc
 
     static void NotifySidebarClickOrDragEnd()
     {
+        bool dragging=sideDragActive;
         sideDragActive = false;
         Interlocked.Exchange(ref sideRefreshRequested, 1);
-        ExtendSidebarScrollWindow(240);
+        // A plain row click must not substitute a rounded thumb for native geometry.
+        if(dragging)ExtendSidebarScrollWindow(240);
         sideTrackWake.Set();
         scanWake.Set();
         uiWake.Set();
@@ -582,6 +584,24 @@ partial class Arc
     }
 
 
+    void BeginRowSwitch(Point p){
+        if(waitingForChat||!Visible||sideDragActive||folderPressed||live==null||
+           Control.ModifierKeys!=Keys.None||GetAncestor(WindowFromPoint(p),2)!=activeTargetHwnd)return;
+        SidebarSnapshot side;
+        lock(gate)side=sharedSidebar;
+        if(side==null||!side.Valid||side.LayoutEpoch!=live.LayoutEpoch||side.WinRect!=live.WinRect||
+           !side.SidebarClip.Contains(p)||FolderAt(side,p,live.DpiScale)!=int.MaxValue)return;
+        foreach(var row in side.Rows){
+            if(row.Folder||row.Current||!row.Box.Contains(p)||row.Key==live.Title||
+               p.X>=row.Box.Right-60*live.DpiScale)continue; // pin/archive buttons
+            long now=Clock.ElapsedMilliseconds;
+            if(!string.IsNullOrEmpty(mainHeader)&&row.Key==mainHeader)return;
+            BeginSwitch(now);
+            // The slower header scan confirms this click, not another navigation.
+            expectHeaderUntil=now+1100;
+            return;
+        }
+    }
     void MouseSignal(IntPtr token){
         // The system can route wheel input to a visible inactive window. A recorder
         // or the settings drawer may have focus. Only respond over our actual rail.
@@ -614,7 +634,7 @@ partial class Arc
             NotifySidebarScrollActivity(true);
         if((flags&2)!=0) {
             PulseGeometry(610);
-            if(sideDragging){sideDragging=false;if(folderPressed)EndFolder();else NotifySidebarClickOrDragEnd();}
+            if(sideDragging){BeginRowSwitch(p);sideDragging=false;if(folderPressed)EndFolder();else NotifySidebarClickOrDragEnd();}
             scanWake.Set();
         }
     }

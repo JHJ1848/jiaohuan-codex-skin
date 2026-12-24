@@ -56,18 +56,66 @@ partial class Arc
     OverlayPane[] returningPanes;
     bool waitingForChat,leavingChat;
     int returnCount,exitCount;
+    long switchMidpoint,expectHeaderUntil;
+    int switchCount;
+    string mainHeader="";
+    // Run only on the UI thread. Layout, input and sidebar tracking continue
+    // throughout both halves. Never replay a captured frame of the previous chat.
+    void BeginSwitch(long now){
+        if(animationsPaused||switchMidpoint!=0||motion!=null)return; // overlapping gestures share a fade
+        PreparePanes();
+        switchMidpoint=now+ReturnFade.Duration;
+        switchCount++;
+        composerFade.To(now,0);
+        irisPane.Fade.To(now,0);
+        dustPane.Fade.To(now,0);
+        topPane.Fade.To(now,0);
+        uiWake.Set();
+    }
+    void ObserveHeader(Scene sc,long now){
+        if(sc.Title==mainHeader||string.IsNullOrWhiteSpace(sc.Title))return;
+        // Some builds expose only the selected sidebar row. Never treat a
+        // missing header, a recycled row or a cached label alone as navigation.
+        if(sc.HeaderRect.IsEmpty){
+            if(!sc.SidebarValid)return;
+            bool selected=false;
+            foreach(var row in sc.Rows){
+                if(row.Current&&!row.Folder&&row.Key==sc.Title){selected=true;break;}
+            }
+            if(!selected)return;
+        }
+        if(mainHeader.Length!=0 && now>expectHeaderUntil)BeginSwitch(now);
+        mainHeader=sc.Title;
+        expectHeaderUntil=0;
+    }
+    void RevealSwitch(long now){
+        long start=switchMidpoint;
+        switchMidpoint=0;
+        composerFade.To(start,255);
+        composerFade.Advance(now);
+        foreach(var pane in returningPanes){
+            if(pane==sideFirePane||pane==sidePane)continue;
+            if(!pane.Visible){pane.Fade.Arm(start);continue;}
+            pane.Fade.To(start,255);
+            pane.Fade.Advance(now);
+        }
+        lastPaperDispatch=-1;
+    }
     LayeredSurface lastComposer;
     void PreparePanes(){
         if(returningPanes==null)returningPanes=new[]{irisPane,dustPane,sideFirePane,sidePane,topPane};
     }
     void BeginReturn(){
         waitingForChat=false;returnCount++;
+        mainHeader="";switchMidpoint=expectHeaderUntil=0;
         long now=Clock.ElapsedMilliseconds;
         PreparePanes();
-        if(leavingChat)composerFade.To(now,255);
+        if(animationsPaused)composerFade.Reset();
+        else if(leavingChat)composerFade.To(now,255);
         else {composerFade.Arm(now);composerFade.FirstFrame(now);}
         foreach(var pane in returningPanes){
-            if(leavingChat&&pane.Visible)pane.Fade.To(now,255);
+            if(animationsPaused)pane.Fade.Reset();
+            else if(leavingChat&&pane.Visible)pane.Fade.To(now,255);
             else pane.Fade.Arm(now);
         }
         leavingChat=false;
@@ -77,9 +125,11 @@ partial class Arc
     // Only a same-window departure can fade. Never put a cached layer on the desktop,
     // on a different host, or over a newly resized viewport.
     bool FadeOutChat(long now){
+        if(animationsPaused)return false;
         if(!leavingChat){
             if(waitingForChat||!Visible||lastComposer==null)return false;
             waitingForChat=leavingChat=true;exitCount++;
+            switchMidpoint=0;
             // Keep the last verified background until the fade ends or reverses.
             paperGoal=null;
             PreparePanes();
@@ -105,6 +155,7 @@ partial class Arc
         if(returningPanes!=null)foreach(var pane in returningPanes){
             if(pane.Fade.Running){wasRunning=true;pane.Fade.Advance(now);}
         }
+        if(switchMidpoint!=0&&now>=switchMidpoint)RevealSwitch(now);
         RenderFrame();
         if(waitingForChat||returningPanes==null)return;
         bool runningFade=composerFade.Running;
@@ -184,11 +235,18 @@ partial class Arc
         }
         double t = Clock.Elapsed.TotalSeconds;
         missingSince=-1;lastGoodHost=h;
+        if(!bridging)ObserveHeader(sc,Clock.ElapsedMilliseconds);
         if (live==null || live.Title!=sc.Title) Interlocked.Exchange(ref lastUseMs,Clock.ElapsedMilliseconds);
         live = sc;
-        AdvanceFire(sc,t);
+        if(!animationsPaused)AdvanceFire(sc,t);
         if(quickMenu!=null){if(bridging)quickMenu.Hide();else quickMenu.Sync(sc,h);}
         UpdateTrayState(sc);
+        if(animationsPaused){
+            PaintRows(sc,side,t,false);
+            PaintChromeAndInput(sc,side,t,false,false);
+            ArrangePanes(h);ApplyMasks();
+            return;
+        }
         UpdateEye(sc,t);
         UpdateDust(sc,t);
 
@@ -203,7 +261,7 @@ partial class Arc
         {
             bool busyChanged = (sc.Busy != prevBusyState);
             bool titleChanged = !string.IsNullOrEmpty(sc.Title) && !string.IsNullOrEmpty(prevTitleState) && sc.Title != prevTitleState;
-            if ((busyChanged || titleChanged) && (t - chromeArcStartSec) >= 1.2)
+            if ((busyChanged || titleChanged) && switchMidpoint==0 && (t - chromeArcStartSec) >= 1.2)
             {
                 chromeArcStartSec = t;
                 chromeArcWasFinish = busyChanged && !sc.Busy;
@@ -260,7 +318,7 @@ partial class Arc
         {
             Point ptr = Cursor.Position;
             Rectangle hover = Rectangle.Empty;
-            if (targetInForeground && !side.SidebarClip.IsEmpty && side.SidebarClip.Contains(ptr))
+            if (!animationsPaused && targetInForeground && !side.SidebarClip.IsEmpty && side.SidebarClip.Contains(ptr))
             {
                 for (int i = 0; i < side.Nav.Count; i++)
                 {
@@ -274,7 +332,7 @@ partial class Arc
             bool sideDataChanged = (side.Version != lastSideVersion);
             bool animated=false;
             foreach(var row in side.Rows)if(!row.Folder && (row.Current?sc.Busy:row.Working)){animated=true;break;}
-            bool sideIntervalDue=animated && t-lastSideDrawSec>=((targetInForeground||drawer!=null)?.022:.064);
+            bool sideIntervalDue=!animationsPaused && animated && t-lastSideDrawSec>=((targetInForeground||drawer!=null)?.022:.064);
 
             if (sideDataChanged || hoverChanged || sideIntervalDue || sc.Busy!=lastPaintedBusy)
             {
@@ -325,18 +383,20 @@ partial class Arc
         }
 
     }
+    FxConfig pausedConfig;
     void PaintChromeAndInput(Scene sc, SidebarSnapshot side, double t,bool chromeArcActive,bool highFpsNeeded)
     {
         // 3) Top Windows menu-bar hairline + session header dark-steel copper arc theme
         if (topChromeEnabled && Fx.Top.On && !sc.TopChromeBounds.IsEmpty && sc.ChatPanelRect.Width>0)
         {
             double topMinDt = sc.Busy?.016:.032;
-            if (!topPane.Visible || shown==null || sc.TopChromeBounds!=shown.TopChromeBounds || (t-lastTopDrawSec)>=topMinDt)
+            if (!topPane.Visible || shown==null || sc.TopChromeBounds!=shown.TopChromeBounds || lastTopDrawSec<0 ||
+                (!animationsPaused && (t-lastTopDrawSec)>=topMinDt))
             {
                 topPane.Present(sc.TopChromeBounds, delegate(Graphics g, LayeredSurface surf)
                 {
                     topCache.EnsureStatic(surf, sc);
-                    TopChromeCache.DrawDynamic(g, sc, t, chromeArcStartSec, chromeArcSeed, chromeArcWasFinish);
+                    if(!animationsPaused)TopChromeCache.DrawDynamic(g, sc, t, chromeArcStartSec, chromeArcSeed, chromeArcWasFinish);
                 });
                 lastTopDrawSec = t;
             }
@@ -348,8 +408,17 @@ partial class Arc
 
         // 4) Composer dark steel frame + typing arc & sparks (zero-alloc DIBSection)
         Rectangle r = sc.EditorRect;
+        if(animationsPaused){
+            if(timerHighRes){timeEndPeriod(1);timerHighRes=false;}
+            targetFrameIntervalMs=160;
+            // Win32 keeps the last submitted plate alive until layout or material changes.
+            if(Visible&&shown!=null&&shown.EditorRect==r&&pausedConfig==Fx&&readyPlate==null&&
+               lastComposer==composerSurface&&motion==null&&GetWindowScreenRect(Handle).Location==new Point(r.X-L,r.Y-T)){
+                shown=live;return;
+            }
+        }
         var plate=wantedPlate;
-        if(plate!=null&&plate!=readyPlate&&plate.W==r.Width&&plate.H==r.Height&&
+        if(!animationsPaused&&plate!=null&&plate!=readyPlate&&plate.W==r.Width&&plate.H==r.Height&&
            (metalW!=r.Width+2*L||metalH!=r.Height+T+20)&&Clock.ElapsedMilliseconds<Interlocked.Read(ref burstGeometryUntil)) {
             PresentFast(sc,t);targetFrameIntervalMs=8;return;
         }
@@ -369,6 +438,7 @@ partial class Arc
             lastComposer=composerSurface;
             if (!Visible) { Show(); stackDirty=true; }
             if(latest!=null && latest.BodyBox==r)RecordPin(latest);
+            if(animationsPaused){pausedConfig=Fx;shown=live;return;}
             MarkSubmission(highFpsNeeded&&targetInForeground);
             if (frameCount++ == 0) fpsStartMs = Clock.ElapsedMilliseconds;
             if (frameCount == 120)
@@ -381,7 +451,7 @@ partial class Arc
                         + " main="+sc.ChatPanelRect+" top="+sc.TopChromeBounds+" FPS " + (119000.0 / dt).ToString("F1")
                         + " activeHz="+animationHz+" managedKB="+(GC.GetTotalMemory(false)/1024)+" gen0="+GC.CollectionCount(0)+" gen2="+GC.CollectionCount(2)
                         + presentations.Report("frame",true)+intervals.Report()+pins.Report("pin",false)+pinReads.Report("read",false)+pinApplies.Report("apply",false)+sidePresents.Report("side",false)
-                        + " exits="+exitCount+" returns="+returnCount+" reveal="+composerFade.Alpha+" dragSteps="+dragSteps+" geometryUs=" + Interlocked.Read(ref positionUs) + " uiReadUs=" +Interlocked.Read(ref positionCostUs)
+                        + " exits="+exitCount+" returns="+returnCount+" switches="+switchCount+" reveal="+composerFade.Alpha+" dragSteps="+dragSteps+" geometryUs=" + Interlocked.Read(ref positionUs) + " uiReadUs=" +Interlocked.Read(ref positionCostUs)
                         + " changes="+Interlocked.Read(ref changeCount)+" quickUs="+Interlocked.Read(ref appliedUs)
                         + " reflows="+settledCount+" maxApplyUs="+peakApply+" masks=" + cutouts.Length + " foreground="+targetInForeground
                         + " rps="+RimSpeed.ToString("F2")+" fireSpeed="+fireSpeed.ToString("F2")+" flameHeight="+FireHeight(fireLevel).ToString("F0")

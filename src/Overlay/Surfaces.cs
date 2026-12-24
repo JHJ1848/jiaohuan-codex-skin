@@ -117,6 +117,7 @@ partial class Arc
         long armed=-1,started=-1;
         public int Alpha=255;
         public bool Running {get{return started>=0;}}
+        public void Reset(){armed=started=-1;Alpha=255;}
         public void Arm(long now){
             armed=now;started=-1;Alpha=0;
         }

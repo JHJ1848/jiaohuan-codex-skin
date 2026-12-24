@@ -219,8 +219,10 @@ partial class Arc
         double nominal=height*(double)height/(height+range);
         // History expansion changes thumb length. Reacquire the range via UIA before mapping it.
         if(longest<22 || Math.Abs(longest-nominal)>Math.Max(5,nominal*.035))return -1;
+        // Rounded thumb ends can gain/lose pixels as the highlight changes.
+        // Scale by the measured scroll range, never by that fluctuating length.
         double center=top+.5*longest-.5*height;
-        int offset=(int)Math.Round(range*.5+center*height/longest);
+        int offset=(int)Math.Round(range*.5+center*height/nominal);
         return Math.Max(0,Math.Min((int)Math.Round(range),offset));
     }
     // Lifetime tied to the tracking thread. No labels, titles or captures are retained.
@@ -344,6 +346,9 @@ partial class Arc
             anchor.Alive=false;RebindRail();return false;
         }
         int dx=read.Left-anchor.LiveBox.Left,dy=read.Top-anchor.LiveBox.Top;
+        // Fractional DPI can round the row and the scroll pattern in opposite
+        // directions. Only filter the idle cross-check, never real scroll deltas.
+        if(hasPosition&&dx==0&&Math.Abs(dy)==1)dy=0;
         if(Math.Abs(read.Width-anchor.LiveBox.Width)>5 || Math.Abs(read.Height-anchor.LiveBox.Height)>3 || Math.Abs(dx)>8){
             RebindRail();
             return false;
@@ -393,6 +398,19 @@ partial class Arc
         if(!PostMessage(mainHwnd,WM_SIDE_READY,IntPtr.Zero,IntPtr.Zero))Interlocked.Exchange(ref sideTickPending,0);
     }
     const int WM_SIDE_READY=0x8007;
+    // A native correction is not a new gesture. Once the thumb fades or is
+    // occluded, stay on native coordinates until the gesture ends.
+    struct ThumbGesture {
+        bool tracking,nativeOnly;
+        public bool ShouldSample(bool hot){
+            if(!hot)tracking=nativeOnly=false;
+            return hot&&!nativeOnly;
+        }
+        public void Record(bool found){
+            if(found)tracking=true;
+            else if(tracking)nativeOnly=true;
+        }
+    }
     long sidePaintDelayUs;
     void ApplySideNow() {
         Interlocked.Exchange(ref sideTickPending,0);
@@ -409,6 +427,7 @@ partial class Arc
         bool active=false;
         double deadline=0;long nextFoldScan=0;
         int previousRate=0;
+        var thumb=new ThumbGesture();
         long verifyAt=0;
         using(var gutter=new Gutter())
         using(var timer=new TickWait())
@@ -416,10 +435,12 @@ partial class Arc
             try{
                 long now=Clock.ElapsedMilliseconds;
                 if(!TrackableRail(activeTargetHwnd)||cachedSidebarContainer==null){
+                    thumb=new ThumbGesture();
                     active=false;deadline=0;lastProbeAt=0;sideTrackWake.WaitOne(120);continue;
                 }
                 long gateTime=Interlocked.Read(ref foldReadyAt);
                 if(gateTime>0 && now<gateTime){
+                    thumb=new ThumbGesture();
                     active=false;deadline=0;lastProbeAt=0;
                     sideTrackWake.WaitOne((int)Math.Min(100,gateTime-now));continue;
                 }
@@ -433,7 +454,8 @@ partial class Arc
                 active=hot;
                 var config=Fx;
                 int rate=config.RailHz;
-                if(!hot&&!config.FixedRail){
+                if(animationsPaused)rate=hot?Math.Min(rate,120):6;
+                else if(!hot&&!config.FixedRail){
                     bool warm=config.KeepRailWarm||cachedLayout.SidebarZone.Contains(Cursor.Position);
                     rate=warm?Math.Min(rate,120):15;
                 }
@@ -446,8 +468,9 @@ partial class Arc
                 bool valid=rail!=null&&rail.Host==activeTargetHwnd&&rail.Container==cachedSidebarContainer;
                 // During motion follow the visible thumb. At rest use native metrics to remove rounding drift.
                 int pixel=-1;
-                if(hot&&valid){
+                if(thumb.ShouldSample(hot&&!animationsPaused)&&valid){
                     try{pixel=gutter.Sample(rail);}catch(System.Runtime.InteropServices.ExternalException){}
+                    thumb.Record(pixel>=0);
                     if(pixel>=0)Interlocked.Increment(ref pixelSamples);
                     else Interlocked.Increment(ref pixelFallbacks);
                 }
@@ -480,10 +503,9 @@ partial class Arc
                     if(snap!=null){PublishSidebarSnapshot(snap);QueueSidePaint();}
                     if(!success && now>=nextRebind){nextRebind=now+(hot?95:740);RebindRail();}
                 }
-                if(moved){
-                    ExtendSidebarScrollWindow(250);active=hot=true;
-                }
-                if(!hot&&rate==15){
+                // Corrections used to reopen the pixel sampler and undo themselves.
+                // Only input and native scroll events extend the tracking window.
+                if(!hot&&rate<=15){
                     deadline=0;lastProbeAt=0;
                     sideTrackWake.WaitOne(Math.Max(1,(int)Math.Round(interval-(Clock.Elapsed.TotalMilliseconds-tick))));
                     continue;

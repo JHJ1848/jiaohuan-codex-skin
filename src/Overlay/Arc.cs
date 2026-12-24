@@ -193,7 +193,7 @@ partial class Arc : Form
             }
             double now=Clock.Elapsed.TotalMilliseconds;
             bool hot=now<Interlocked.Read(ref inputPulseUntil);
-            double interval=hot?SideTrackIntervalMs:(targetInForeground?24.0:92.0);
+            double interval=animationsPaused?(hot?16:100):hot?SideTrackIntervalMs:(targetInForeground?24.0:92.0);
                 Interlocked.Increment(ref positionCount);
                 if(!hot){n=0;}
                 else if(n++==0)start=now;
@@ -347,6 +347,7 @@ partial class Arc : Form
     }
     readonly LayeredSurface quickSurf=new LayeredSurface();
     void PresentFast(Scene sc,double t) {
+        if(animationsPaused){uiWake.Set();return;}
         Rectangle r=sc.EditorRect;
         int w=r.Width,h=r.Height;
         quickSurf.Ensure(w+2*L,h+T+20);quickSurf.Clear();

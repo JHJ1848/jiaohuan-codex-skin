@@ -145,7 +145,7 @@ partial class Arc
             int right=Math.Min(panelBox.Right-D(12),r.Right-D(4));
             int y=r.Top-D(48);
             int width=right-Math.Max(panelBox.Left+D(8),r.Left);
-            int tw=D(114),th=D(32);
+            int tw=D(146),th=D(32);
             // During a split transition the panel can temporarily span the whole client.
             bool beside=Math.Min(r.Left-panelBox.Left,panelBox.Right-r.Right)>=tw+D(21);
             var nextTab=beside?new Rectangle(r.Right+D(9),r.Top+D(8),tw,th)
@@ -178,6 +178,10 @@ partial class Arc
                                 failures.Add("Phrase menu bounds "+menu.Bounds+" @"+dpi+" right="+right);
                             using(var bitmap=new Bitmap(menu.Width,menu.Height))
                                 menu.DrawToBitmap(bitmap,menu.ClientRectangle);
+                            int tail=expand?menu.D(85):0;
+                            if(menu.Hit(new Point(menu.Width-tail-menu.D(16),menu.D(16)))!=5||
+                               menu.Hit(new Point(menu.Width-tail-menu.D(49),menu.D(16)))!=4)
+                                failures.Add("Animation and settings hit areas overlap");
                         }
                     }
                 }
@@ -190,8 +194,12 @@ partial class Arc
         }
         int Hit(Point p){
             if(!ClientRectangle.Contains(p))return -1;
-            if(!open)return p.X>=Width-D(33)?4:0;
-            if(p.Y<D(43)&&p.X>=Width-D(124)&&p.X<Width-D(85))return 4;
+            int tail=open?D(85):0;
+            if((!open||p.Y<D(43))&&p.X<Width-tail){
+                if(p.X>=Width-tail-D(32))return 5;
+                if(p.X>=Width-tail-D(65))return 4;
+            }
+            if(!open)return 0;
             if(p.Y<D(43))return p.X>=Width-D(40)?0:p.X>=Width-D(85)?1:-1;
             int at=(p.Y-D(43))/D(37);
             if(at<Count)return 10+2*(start+at)+(p.X>=Width-D(43)?1:0);
@@ -211,11 +219,13 @@ partial class Arc
             if(!match||k<0||editing||sending)return;
             if(GetForegroundWindow()!=host){
                 var settings=owner.drawer;
+                if(k==5&&e.Button==MouseButtons.Left&&settings!=null&&settings.IsHandleCreated&&GetForegroundWindow()==settings.Handle)owner.ToggleAnimations();
                 if(k==4&&e.Button==MouseButtons.Left&&settings!=null&&settings.IsHandleCreated&&GetForegroundWindow()==settings.Handle)settings.Close();
                 return;
             }
             if(e.Button==MouseButtons.Right && k>=10)k|=1;
             else if(e.Button!=MouseButtons.Left)return;
+            if(k==5){owner.ToggleAnimations();return;}
             if(k==4){if(!sending)owner.ShowSettings(true);return;}
             if(k==0){if(open)CloseList();else{Reload();open=true;hover=-1;Place();Invalidate();}return;}
             if(broken)return;
@@ -247,7 +257,8 @@ partial class Arc
             g.DrawImageUnscaled(plate,0,0);
             using(var border=new Pen(hover==0?Color.FromArgb(158,91,77):Color.FromArgb(86,61,56),1.2f))
             using(var path=Rim(.8f,.8f,Width-1.7f,Height-1.7f,D(10)))g.DrawPath(border,path);
-            float cx=Width-D(open?104:16.5f),cy=open?D(21):Height*.5f;
+            float powerX=Width-D(open?101:16);
+            float cx=Width-D(open?133.5f:48.5f),cy=open?D(21):Height*.5f;
             using(var pen=new Pen(hover==4?accent:dim,Math.Max(1,scale*1.4f))){
                 var hold=g.Save();g.TranslateTransform(cx,cy);
                 float radius=scale*6;
@@ -256,10 +267,20 @@ partial class Arc
                 pen.Width=scale*2.4f;
                 for(int j=0;j<8;j++){g.DrawLine(pen,0,-radius,0,-scale*8);g.RotateTransform(45);}
                 g.Restore(hold);
-                if(!open){pen.Width=1;pen.Color=Color.FromArgb(76,63,60);g.DrawLine(pen,Width-D(33),D(7),Width-D(33),Height-D(7));}
+                if(!open){pen.Width=1;pen.Color=Color.FromArgb(76,63,60);g.DrawLine(pen,Width-D(65),D(7),Width-D(65),Height-D(7));}
             }
-            if(!open){Write(g,"‹",new Rectangle(0,0,D(21),Height),accent,true);Write(g,"常用语",new Rectangle(D(19),0,Width-D(54),Height),ink,true);return;}
-            Write(g,"常用语",new Rectangle(D(12),0,Width-D(134),D(43)),ink);
+            var state=g.Save();
+            g.TranslateTransform(powerX,cy);g.ScaleTransform(scale,scale);
+            if(hover==5)using(var fill=new SolidBrush(Color.FromArgb(82,131,67,60)))g.FillEllipse(fill,-12,-12,24,24);
+            using(var pen=new Pen(hover==5?ink:animationsPaused?accent:dim,1.35f))
+            using(var brush=new SolidBrush(pen.Color)){
+                g.DrawEllipse(pen,-8,-8,16,16);
+                if(animationsPaused)g.FillPolygon(brush,new[]{new PointF(-2,-4),new PointF(4,0),new PointF(-2,4)});
+                else {g.FillRectangle(brush,-3,-3.4f,2,6.8f);g.FillRectangle(brush,1,-3.4f,2,6.8f);}
+            }
+            g.Restore(state);
+            if(!open){Write(g,"‹",new Rectangle(0,0,D(21),Height),accent,true);Write(g,"常用语",new Rectangle(D(19),0,Width-D(86),Height),ink,true);return;}
+            if(Width>=D(218))Write(g,"常用语",new Rectangle(D(12),0,Width-D(166),D(43)),ink);
             Write(g,"＋",new Rectangle(Width-D(83),0,D(43),D(43)),hover==1?ink:accent,true);
             Write(g,"›",new Rectangle(Width-D(40),0,D(40),D(43)),hover==0?ink:dim,true);
             if(Count==0)Write(g,broken?"读取失败":"＋  添加第一条常用语",new Rectangle(0,D(43),Width,D(37)),accent,true);

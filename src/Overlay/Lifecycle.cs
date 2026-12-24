@@ -13,6 +13,35 @@ using System.Windows.Forms;
 
 partial class Arc
 {
+    static volatile bool animationsPaused;
+    static string AnimationStateFile{get{return Path.Combine(Path.GetDirectoryName(EffectsFile),"animations.txt");}}
+    ToolStripMenuItem pauseItem;
+    void ToggleAnimations(){
+        SetAnimationsPaused(!animationsPaused);
+        try{
+            Directory.CreateDirectory(Path.GetDirectoryName(AnimationStateFile));
+            File.WriteAllText(AnimationStateFile,animationsPaused?"paused":"playing");
+        }catch(IOException){NotifyPauseSaveFailure();}
+        catch(UnauthorizedAccessException){NotifyPauseSaveFailure();}
+    }
+    void NotifyPauseSaveFailure(){
+        if(tray!=null)tray.ShowBalloonTip(3000,Skin.Name,"动画开关仅本次生效，无法写入本地设置。",ToolTipIcon.Warning);
+    }
+    void SetAnimationsPaused(bool paused){
+        animationsPaused=paused;
+        if(pauseItem!=null)pauseItem.Text=paused?"恢复全局动画":"暂停全局动画";
+        if(quickMenu!=null)quickMenu.Invalidate();
+        switchMidpoint=expectHeaderUntil=0;
+        PreparePanes();
+        composerFade.Reset();
+        foreach(var pane in returningPanes)pane.Fade.Reset();
+        lock(paperLock){paperGoal=null;paperReady=null;lastPaperPaint=null;}
+        irisPane.HideSafe();sideFirePane.HideSafe();dustPane.HideSafe();
+        lastSideVersion=-1;lastSideFire=lastTopDrawSec=lastPaperDispatch=-1;
+        pausedConfig=null;frameCount=0;previousSubmission=0;
+        if(!paused){irisPane.Fade.Arm(Clock.ElapsedMilliseconds);sideFirePane.Fade.Arm(Clock.ElapsedMilliseconds);}
+        uiWake.Set();sideTrackWake.Set();followWake.Set();scanWake.Set();
+    }
     Arc()
     {
         FormBorderStyle = FormBorderStyle.None;
@@ -29,6 +58,9 @@ partial class Arc
         try{ ApplyFx(LoadFx(EffectsFile)); }
         catch{ tray.ShowBalloonTip(4000,"特效设置","设置文件读取失败，已保留文件并使用默认值。",ToolTipIcon.Warning); }
         quickMenu=new PhraseMenu(this);
+        try{if(File.Exists(AnimationStateFile)&&File.ReadAllText(AnimationStateFile)=="paused")SetAnimationsPaused(true);}
+        catch(IOException){NotifyPauseSaveFailure();}
+        catch(UnauthorizedAccessException){NotifyPauseSaveFailure();}
         InstallHooks();
 
         Application.ApplicationExit += delegate { CleanupAll(); };
@@ -44,6 +76,8 @@ partial class Arc
     {
         var menu = new ContextMenuStrip();
         menu.Items.Add("特效设置",null,delegate{ ShowSettings(); });
+        pauseItem=new ToolStripMenuItem("暂停全局动画",null,delegate{ToggleAnimations();});
+        menu.Items.Add(pauseItem);
         menu.Items.Add(new ToolStripSeparator());
 
         miPlateToggle = new ToolStripMenuItem("输入框烟玻璃", null, delegate
@@ -158,6 +192,8 @@ partial class Arc
         public Point[] Offsets;
         public int Count;
         public long At;
+        public bool FadingOut;
+        public int LastAlpha=-1;
         public WindowMotion(IntPtr host,Rectangle origin,Form[] layers){
             Host=host;Origin=Current=origin;
             Handles=new IntPtr[layers.Length];Offsets=new Point[layers.Length];
@@ -185,7 +221,23 @@ partial class Arc
     bool nativeDrag;
     long eyeCarryUntil,dragFinishAt,dragSteps;
     double lastDragDraw;
+    // Once per gesture, not once per location event. Keep moving the real layers
+    // even after they reach zero so short drags can reverse without a position jump.
+    void SetDragFade(bool moving){
+        if(animationsPaused||motion==null||motion.FadingOut==moving||waitingForChat)return;
+        motion.FadingOut=moving;
+        switchMidpoint=0;
+        long now=Clock.ElapsedMilliseconds;
+        PreparePanes();
+        composerFade.To(now,moving?0:255);
+        foreach(var pane in returningPanes){
+            if(pane.Visible)pane.Fade.To(now,moving?0:255);
+            else if(!moving)pane.Fade.Arm(now);
+        }
+        uiWake.Set();
+    }
     void ReleaseMotion(bool sync){
+        SetDragFade(false);
         isMoveSizing=false;
         if(sync && motion!=null){
             dragFinishAt=Clock.ElapsedMilliseconds;
@@ -215,6 +267,7 @@ partial class Arc
         }
         if(motion.Current!=rect){
             if(!motion.Move(rect)){ReleaseMotion(false);return false;}
+            if(isMoveSizing)SetDragFade(true);
             dragSteps++;
         }
         return true;
@@ -225,7 +278,7 @@ partial class Arc
         if(host!=m.Host||!MoveLayers(host,GetWindowScreenRect(host))){ReleaseMotion(false);return false;}
         long now=Clock.ElapsedMilliseconds;
         // Some title-bar implementations report only location changes.
-        if(isMoveSizing && now-m.At>=(nativeDrag?360:88) && (!nativeDrag||GetAsyncKeyState(1)>=0)){
+        if(isMoveSizing && now-m.At>=(nativeDrag?360:88) && GetAsyncKeyState(1)>=0){
             nativeDrag=false;ReleaseMotion(true);
         }
         if(!isMoveSizing){
@@ -242,16 +295,27 @@ partial class Arc
                 motion=null;stackDirty=true;frameCount=0;return false;
             }
         }
-        targetFrameIntervalMs=8;
+        targetFrameIntervalMs=animationsPaused?33:8;
+        if(quickMenu!=null)quickMenu.FadeAway();
+        if(animationsPaused)return true;
         double t=Clock.Elapsed.TotalSeconds;
-        if(t-lastDragDraw>=.015 && Visible && live!=null){
-            lastDragDraw=t;
-            AdvanceFire(live,t);
-            RenderComposerInto(composerSurface,live,t);
+        int alpha=composerFade.Alpha;
+        bool redraw=lastComposer==null || (alpha>0&&t-lastDragDraw>=.015);
+        if((alpha!=m.LastAlpha||redraw) && Visible && live!=null){
+            // Between animation frames, submit only the new constant alpha.
+            var surface=lastComposer;
+            if(redraw){
+                lastDragDraw=t;
+                AdvanceFire(live,t);
+                RenderComposerInto(composerSurface,live,t);
+                surface=composerSurface;
+            }
             var pt=new Point(live.EditorRect.X-L+m.Current.X-m.Origin.X,live.EditorRect.Y-T+m.Current.Y-m.Origin.Y);
-            var sz=new Size(composerSurface.Width,composerSurface.Height);
+            var sz=new Size(surface.Width,surface.Height);
             var zero=Point.Empty;int blend=composerFade.Apply(BLEND_PREMUL_255);
-            if(UpdateLayeredWindow(Handle,IntPtr.Zero,ref pt,ref sz,composerSurface.Hdc,ref zero,0,ref blend,ULW_ALPHA))lastComposer=composerSurface;
+            if(UpdateLayeredWindow(Handle,IntPtr.Zero,ref pt,ref sz,surface.Hdc,ref zero,0,ref blend,ULW_ALPHA)){
+                lastComposer=surface;m.LastAlpha=alpha;
+            }
         }
         return true;
     }
@@ -334,6 +398,7 @@ partial class Arc
     void HideAllOverlays()
     {
         waitingForChat=true;leavingChat=false;lastComposer=null;
+        switchMidpoint=expectHeaderUntil=0;mainHeader="";
         nativeDrag=false;ReleaseMotion(false);eyeCarryUntil=0;
         if(quickMenu!=null&&!quickMenu.IsDisposed)quickMenu.Hide();
         paperGoal=null;paperReady=null;

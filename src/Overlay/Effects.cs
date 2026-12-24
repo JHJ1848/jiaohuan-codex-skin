@@ -20,20 +20,27 @@ partial class Arc
     }
     [DataContract]
     public sealed class FxConfig {
+        internal static readonly int[] Rates={60,120,144,165,240,260,520};
+        [DataMember] public EclipseOptions Eclipse=new EclipseOptions();
+        [DataMember] public int RailHz=260;
+        [DataMember] public bool FixedRail,KeepRailWarm;
         [DataMember] public FxPart Ring=new FxPart{Style=2},Fire=new FxPart{Palette=3},Bolt=new FxPart(),Side=new FxPart(),
             Account=new FxPart{Palette=3},Top=new FxPart(),Eye=new FxPart(),Halo=new FxPart(),
             Glass=new FxPart{Bright=.45f};
         public FxPart[] Parts(){return new[]{Ring,Fire,Bolt,Side,Account,Top,Eye,Halo,Glass};}
         public FxConfig Copy(){
-            return new FxConfig{Ring=Ring.Copy(),Fire=Fire.Copy(),Bolt=Bolt.Copy(),Side=Side.Copy(),Account=Account.Copy(),
+            return new FxConfig{Eclipse=Eclipse.Copy(),RailHz=RailHz,FixedRail=FixedRail,KeepRailWarm=KeepRailWarm,Ring=Ring.Copy(),Fire=Fire.Copy(),Bolt=Bolt.Copy(),Side=Side.Copy(),Account=Account.Copy(),
                 Top=Top.Copy(),Eye=Eye.Copy(),Halo=Halo.Copy(),Glass=Glass.Copy()};
         }
         static float Limit(float v,float lo,float hi){return float.IsNaN(v)?lo:Math.Max(lo,Math.Min(hi,v));}
         public void Validate(){
+            if(Eclipse==null)Eclipse=new EclipseOptions();
+            Eclipse.Validate();
+            if(Array.IndexOf(Rates,RailHz)<0)RailHz=260;
             int i=0;
             foreach(var p in Parts()){
                 if(p==null)throw new InvalidDataException();
-                p.Style=(int)Limit(p.Style,0,i==0?4:i==3?2:0);
+                p.Style=(int)Limit(p.Style,0,i==0?4:(i==3||i==6||i==7)?2:0);
                 p.Palette=(int)Limit(p.Palette,0,i==7?1:3);
                 p.Count=(int)Limit(p.Count,5,10);
                 p.Bright=Limit(p.Bright,minB[i]*.01f,maxB[i]*.01f);
@@ -53,6 +60,7 @@ partial class Arc
                 if(i==2||i==7) rate*=p.Speed;
                 float glow=i==6||i==8?1:p.Glow;
                 float complexity=i==0?new[]{.82f,1f,1f,1.07f,1.25f}[p.Style]:1;
+                if(i==7)complexity*=.6f+.4f*Eclipse.Hz/60f+.1f*Eclipse.Density/100f;
                 total+=weights[i]*complexity*(.35f+.25f*area+.2f*glow+.2f*rate);
             }
             return Math.Min(100,(int)Math.Round(total));
@@ -60,7 +68,7 @@ partial class Arc
     }
     static readonly int[] weights={7,12,5,8,5,4,8,5,1},
         minB={15,30,30,20,30,15,30,0,0},maxB={100,100,100,100,100,100,140,200,65},
-        minS={50,60,60,60,50,50,60,90,100},maxS={150,125,120,150,100,150,110,125,100};
+        minS={50,60,60,60,50,50,60,45,100},maxS={150,125,120,150,100,150,110,100,100};
     static volatile FxConfig Fx=new FxConfig();
     static readonly string EffectsFile=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".codex","obsidian","effects.json");
     static FxConfig LoadFx(string path){
@@ -91,6 +99,7 @@ partial class Arc
     void ApplyFx(FxConfig cfg){
         var old=Fx;
         Fx=cfg;
+        if(old.RailHz!=cfg.RailHz||old.FixedRail!=cfg.FixedRail||old.KeepRailWarm!=cfg.KeepRailWarm)sideTrackWake.Set();
         composerGlassEnabled=cfg.Glass.On&&cfg.Glass.Bright>0;
         composerPlatePercent=(int)Math.Round(cfg.Glass.Bright*100);
         composerOxideEnabled=cfg.Glass.On&&cfg.Glass.Glow>0;
@@ -111,7 +120,7 @@ partial class Arc
         if(!old.Side.Same(cfg.Side))lastSideVersion=-1;
         if(!old.Top.Same(cfg.Top))lastTopDrawSec=-1;
         if(!old.Account.Same(cfg.Account))lastSideFire=-1;
-        if(!old.Eye.Same(cfg.Eye)||!old.Halo.Same(cfg.Halo))lastPaperDispatch=-1;
+        if(!old.Eye.Same(cfg.Eye)||!old.Halo.Same(cfg.Halo)||old.Eclipse!=cfg.Eclipse)lastPaperDispatch=-1;
         SyncTrayChecks(false);uiWake.Set();
     }
     [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -404,7 +413,9 @@ partial class Arc
         }
         protected override AccessibleObject CreateAccessibilityInstance(){return new DrawerAccess(this);}
         public void SwitchPage(int n){
-            if(n==page)return;
+            if(n==page&&!railPage&&!eclipsePage)return;
+            eclipsePage=false;
+            railPage=false;
             page=n;Render();
         }
         static readonly string[] detail={"沿输入框边缘循环，工作时逐渐加速","高度和节奏跟随推理档位与任务时长","输入时短暂放电，试放不会发送消息","为运行中的会话显示流光","保留账号栏上方的黑炎","沿主会话顶部两条纹理线流动","主会话运行时，背景切换为动态效果","仅在主会话运行且背景动画展开后显示","调整输入框底板，不改变聊天背景"};
@@ -492,7 +503,100 @@ partial class Arc
             tick.Tick+=delegate{UpdateScore();};tick.Start();fixedCount=items.Count;Render();UpdateScore();
         }
         protected override void Dispose(bool disposing){if(disposing){Finish();tick.Dispose();}base.Dispose(disposing);}
+        bool eclipsePage;
+        void EclipseSettings(FxPart p){
+            var e=draft.Eclipse;
+            ActionAt(true,eclipsePage?"‹  光影样式":"动态与性能  ›",187,35,126,30,delegate{eclipsePage=!eclipsePage;Render();});
+            LabelAt(true,draft.Eye.On?"开眼时释放，结束回收":"请先开启会话背景",4,35,181,30);
+            if(!eclipsePage){
+                string[] labels={"暗蚀  ·  破碎日冕","血丝  ·  密集纤维","幽烬  ·  暗流烟尘"};
+                LabelAt(true,"光影风格",4,76,75,31);
+                EmberButton select=null;
+                select=ActionAt(true,labels[p.Style],84,76,224,32,delegate{PickStyle(select,p,labels);});
+                select.Picker=true;
+                for(int i=0;i<2;i++){
+                    int k=i;
+                    var chip=ActionAt(true,k==0?"暗红":"酒红",4+k*155,115,149,30,delegate{p.Palette=k;Preview();Render();});
+                    chip.Swatch=Color.FromArgb(k==0?157:140,k==0?33:23,k==0?39:65);chip.Selected=p.Palette==k;
+                }
+                Slider("透明度",149,0,200,100*p.Bright,v=>p.Bright=v/100,"%");
+                Slider("放射半径",184,45,100,100*p.Size,v=>p.Size=v/100,"%");
+                Slider("纤维密度",219,0,160,e.Density,v=>e.Density=(int)v,"%");
+                Slider("光晕强度",254,0,150,100*p.Glow,v=>p.Glow=v/100,"%");
+                Slider("边缘锐度",289,50,160,e.Sharpness,v=>e.Sharpness=(int)v,"%");
+                Slider("扰动强度",324,0,160,e.Warp,v=>e.Warp=(int)v,"%");
+            }else{
+                Slider("粒子密度",78,0,160,e.Sparks,v=>e.Sparks=(int)v,"%");
+                Slider("动画速度",120,50,150,100*p.Speed,v=>p.Speed=v/100,"×");
+                LabelAt(true,"思考档位联动",4,166,190,32);
+                var effort=ActionAt(true,e.IgnoreEffort?"关闭":"开启",231,166,86,32,delegate{e.IgnoreEffort=!e.IgnoreEffort;Preview();Render();});
+                effort.Selected=!e.IgnoreEffort;effort.Toggle=true;effort.AccessibleName="思考档位联动";
+                LabelAt(true,"执行时长联动",4,208,190,32);
+                var duration=ActionAt(true,e.IgnoreDuration?"关闭":"开启",231,208,86,32,delegate{e.IgnoreDuration=!e.IgnoreDuration;Preview();Render();});
+                duration.Selected=!e.IgnoreDuration;duration.Toggle=true;duration.AccessibleName="执行时长联动";
+                LabelAt(true,"独立刷新率上限",4,255,307,30);
+                for(int i=0;i<3;i++){
+                    int hz=30<<i;
+                    ActionAt(true,hz+" Hz",4+104*i,292,98,32,delegate{e.Hz=hz;Preview();Render();}).Selected=e.Hz==hz;
+                }
+                LabelAt(true,"仅使用界面可见的档位，待机休眠",4,329,310,28);
+            }
+        }
+        bool railPage;
+        EmberButton railStats,cpuStats;
+        long statTime,statSamples;
+        double cpuTime;
+        static double CpuMs(){
+            using(var process=System.Diagnostics.Process.GetCurrentProcess())return process.TotalProcessorTime.TotalMilliseconds;
+        }
+        void ReadRailStats(){
+            long now=Clock.ElapsedMilliseconds,elapsed=now-statTime;
+            if(elapsed<600||railStats==null)return;
+            long samples=System.Threading.Interlocked.Read(ref barGood);
+            double cpu=CpuMs();
+            railStats.Text=String.Format("有效采样  {0:F0} Hz     最近读取  {1:F2} ms",
+                (samples-statSamples)*1000.0/elapsed,System.Threading.Interlocked.Read(ref barSampleUs)/1000.0);
+            cpuStats.Text=String.Format("皮肤进程 CPU  {0:F2}%  ·  整机口径",100*(cpu-cpuTime)/elapsed/Environment.ProcessorCount);
+            statTime=now;statSamples=samples;cpuTime=cpu;
+            railStats.Invalidate();cpuStats.Invalidate();
+        }
+        void RenderRailSettings(){
+            ActionAt(true,"‹  返回样式",4,38,100,30,delegate{railPage=false;Render();});
+            LabelAt(true,"定位采样上限  ·  Hz",4,75,304,26);
+            var choices=new EmberButton[FxConfig.Rates.Length];
+            for(int i=0;i<choices.Length;i++){
+                int hz=FxConfig.Rates[i];
+                var button=choices[i]=ActionAt(true,hz.ToString(),4+i%4*78,106+i/4*36,71,31,delegate{
+                    draft.RailHz=hz;
+                    for(int k=0;k<choices.Length;k++){
+                        choices[k].Selected=FxConfig.Rates[k]==hz;choices[k].Invalidate();
+                    }
+                    Preview();
+                });
+                button.Selected=draft.RailHz==hz;
+                button.AccessibleName=hz+" Hz";
+            }
+            LabelAt(true,"动态刷新",4,184,180,32);
+            EmberButton auto=null,rest=null;
+            Action sync=delegate{
+                auto.Selected=!draft.FixedRail;auto.Text=auto.Selected?"开启":"关闭";auto.Invalidate();
+                if(rest!=null){rest.Selected=!draft.KeepRailWarm;rest.Text=rest.Selected?"开启":"关闭";rest.Invalidate();}
+            };
+            auto=ActionAt(true,"",231,184,86,32,delegate{draft.FixedRail=!draft.FixedRail;Preview();Render();});
+            auto.Toggle=true;auto.AccessibleName="动态刷新";
+            if(!draft.FixedRail){
+                LabelAt(true,"滚动结束降频",4,220,199,32);
+                rest=ActionAt(true,"",231,220,86,32,delegate{draft.KeepRailWarm=!draft.KeepRailWarm;sync();Preview();Render();});
+                rest.Toggle=true;rest.AccessibleName="滚动结束降频";
+                LabelAt(true,draft.KeepRailWarm?"非滚动时最高 120 Hz":"悬停最高 120 Hz，移出后 15 Hz",4,252,312,29);
+            }else LabelAt(true,"可见时持续按所选档位采样",4,222,312,30);
+            sync();
+            railStats=LabelAt(true,"正在采样…",4,291,314,30);
+            cpuStats=LabelAt(true,"",4,322,314,30);
+            statTime=Clock.ElapsedMilliseconds;statSamples=System.Threading.Interlocked.Read(ref barGood);cpuTime=CpuMs();
+        }
         void UpdateScore(){
+            if(railPage)ReadRailStats();
             bool work=host.live!=null&&host.live.Busy;
             int value=draft.Score(false,work,Clock.ElapsedMilliseconds-LastArcMs()<860);
             string next=String.Format("预估 {0} {1}   /   峰值 {2}",value<30?"低":value<60?"中":"高",value,draft.Score(true,true,true));
@@ -528,7 +632,12 @@ partial class Arc
             enable=ActionAt(true,"",231,0,86,32,delegate{p.On=!p.On;repaint();Preview();});
             enable.Toggle=true;repaint();
             var caption=LabelAt(true,names[page],4,0,178,32);caption.ForeColor=ForeColor;caption.Font=heading;
-            LabelAt(true,detail[page],4,32,312,26);
+            if(page==7){EclipseSettings(p);Invalidate(R(10,65,460,370));return;}
+            if(page==3){
+                if(railPage){RenderRailSettings();Invalidate(R(10,65,460,370));return;}
+                LabelAt(true,detail[page],4,34,200,26);
+                ActionAt(true,"刷新设置  ›",210,34,100,29,delegate{railPage=true;Render();});
+            }else LabelAt(true,detail[page],4,32,312,26);
             int y=69;
             if(page==0||page==3){
                 LabelAt(true,"流光样式",4,y,72,30);
@@ -559,9 +668,16 @@ partial class Arc
                 Slider(page==3?"线宽":page==7?"半径":"尺寸",y,minS[page],maxS[page],p.Size*100,v=>p.Size=v/100,"%");y+=37;
                 Slider("速度",y,50,150,p.Speed*100,v=>p.Speed=v/100,"×");y+=37;
             }
+            if(page==6){
+                LabelAt(true,"持续模式",4,y,92,30);
+                string[] modes={"自动识别","始终月读","始终原图"};
+                for(int i=0;i<3;i++){
+                    int k=i;
+                    ActionAt(true,modes[i],4+104*i,y+34,98,33,delegate{p.Style=k;Preview();Render();}).Selected=p.Style==k;
+                }
+            }
             if(page==2)ActionAt(true,"试放闪电",4,y+6,108,34,delegate{testArcMs=Clock.ElapsedMilliseconds;uiWake.Set();});
             if(page==3)Slider("近期会话",y,5,10,p.Count,v=>p.Count=(int)v," 条");
-            if(page==7&&!draft.Eye.On)LabelAt(true,"请先开启会话背景",4,y+6,300,32);
             Invalidate(R(10,65,460,370));
         }
     }

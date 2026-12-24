@@ -498,6 +498,16 @@ partial class Arc
                 new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),WorkStatus));
         }
     }
+    // Only the selected model label in the main composer carries the mode.
+    // A standalone "Persistent" tooltip is also shown before activation.
+    static bool PersistentModel(string label){
+        if(String.IsNullOrEmpty(label))return false;
+        string text=label.TrimEnd();
+        const string token="Persistent";
+        int end=text.Length-token.Length;
+        return end>1&&Char.IsWhiteSpace(text[end-1])&&text.EndsWith(token,StringComparison.OrdinalIgnoreCase)
+            &&(text.IndexOf("GPT-",StringComparison.OrdinalIgnoreCase)>=0||text.IndexOf("Astra",StringComparison.OrdinalIgnoreCase)>=0);
+    }
     static bool IsLiveStatus(string label) {
         var name=(label??"").Trim().TrimEnd('.','…').ToLowerInvariant();
         return name=="正在处理"||name=="正在执行"||name=="正在运行"||name=="正在思考"||name=="执行中"||
@@ -1031,9 +1041,10 @@ partial class Arc
                             else if(primary && (word.StartsWith("发送")||word=="send"||word.StartsWith("send ")||word.StartsWith("提交")||word=="submit")){
                                 sc.Idle=true;
                             }
-                            if (name.Contains("GPT-") || name.Contains("Astra") || name.Contains("模型") || name.Contains("model"))
+                            if (!sc.Persistent&&(word.Contains("gpt-")||word.Contains("astra")||name.Contains("模型")||word.Contains("model")))
                             {
                                 sc.ModelRect=b;effortButton=el;
+                                sc.Persistent=PersistentModel(name);sc.LevelStamp=Clock.ElapsedMilliseconds;
                                 int detectedEffort = PowerLevel(name);
                                 if (detectedEffort!=0) {sc.Effort=detectedEffort;sc.LevelStamp=Clock.ElapsedMilliseconds;}
                             }
@@ -1163,7 +1174,8 @@ partial class Arc
         {
             bool sameRun = prevScene!=null && prevScene.Busy && sc.Title==prevScene.Title;
             sc.Started = sameRun ? prevScene.Started : Clock.Elapsed.TotalSeconds;
-            if (sc.Effort==0 && sameRun) sc.Effort = prevScene.Effort;
+            if (sc.Effort==0 && sameRun&&!sc.Persistent) sc.Effort = prevScene.Effort;
+            if(sameRun&&sc.ModelRect.IsEmpty)sc.Persistent=prevScene.Persistent;
         }
 
         // Compute chat panel rect & top chrome geometry before sidebar clip refinement

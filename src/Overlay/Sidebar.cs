@@ -515,7 +515,7 @@ partial class Arc
         public Rectangle ModelRect;
         public List<Rectangle> Nav = new List<Rectangle>();
         public List<Row> Rows = new List<Row>();
-        public bool Busy;
+        public bool Busy, Persistent;
         public int Effort;
         public double Started;
         public long LevelStamp,LastStopMs;

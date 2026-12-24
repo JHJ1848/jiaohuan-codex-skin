@@ -92,7 +92,7 @@ partial class Arc
                     if (priorWindow==fg && priorVisible!=null && priorVisible.Busy && snap.Busy
                         && snap.Title.Length>0 && priorVisible.Title==snap.Title) {
                         snap.Started=priorVisible.Started;
-                        if (snap.Effort==0) snap.Effort=priorVisible.Effort;
+                        if (snap.Effort==0&&!snap.Persistent) snap.Effort=priorVisible.Effort;
                     }
                     priorVisible=snap;
                     priorWindow=fg;
@@ -136,7 +136,7 @@ partial class Arc
         }
     }
 
-    // ===================== Dedicated Lightweight Sidebar Scroll/Inertia Tracker (120 Hz target while scrolling, parked while idle) =====================
+    // ===================== Dedicated Lightweight Sidebar Scroll/Inertia Tracker (independent sampling cadence) =====================
     int sideTickPending;
     long lastTrackMicros, sampleMicros, samples;
     double lastProbeAt, sampleStart;
@@ -145,16 +145,18 @@ partial class Arc
     sealed class RailBasis {
         public IntPtr Host;
         public AutomationElement Container;
-        public Rectangle Area;
+        public Rectangle Area,Track;
         public double Span;
         public int Offset;
         public long Epoch;
     }
     static volatile RailBasis basis;
     static long barGood,barChanged,barLost,barSampleUs,rangeChanges,backgroundMoves;
+    static long pixelSamples,pixelFallbacks;
     static int barLive;
     [ThreadStatic] static CacheRequest railMetrics;
     struct ScrollPosition {
+        public Rectangle Track;
         public int Offset;
         public double Span;
         public static bool FromPercent(int height,double view,double percent,out ScrollPosition result){
@@ -181,8 +183,10 @@ partial class Arc
             var sample=container.GetUpdatedCache(railMetrics);
             var view=sample.GetCachedPropertyValue(ScrollPattern.VerticalViewSizeProperty,true);
             var percent=sample.GetCachedPropertyValue(ScrollPattern.VerticalScrollPercentProperty,true);
-            return view is double && percent is double &&
-                ScrollPosition.FromPercent(Box(sample.Cached.BoundingRectangle).Height,(double)view,(double)percent,out position);
+            var track=Box(sample.Cached.BoundingRectangle);
+            if(!(view is double && percent is double &&
+                ScrollPosition.FromPercent(track.Height,(double)view,(double)percent,out position)))return false;
+            position.Track=track;return true;
         }catch(ElementNotAvailableException){return false;}
         catch(InvalidOperationException){return false;}
         catch(COMException){return false;}
@@ -190,11 +194,70 @@ partial class Arc
     static RailBasis PrepareBasis(AutomationElement el,Rectangle clip,long epoch) {
         ScrollPosition pos;
         if(clip.IsEmpty||!ReadPosition(el,out pos))return null;
-        return new RailBasis{Host=activeTargetHwnd,Container=el,Area=clip,Span=pos.Span,Epoch=epoch,Offset=pos.Offset};
+        return new RailBasis{Host=activeTargetHwnd,Container=el,Area=clip,Track=pos.Track,Span=pos.Span,Epoch=epoch,Offset=pos.Offset};
     }
     static bool TrackableRail(IntPtr host){
         return host!=IntPtr.Zero&&host==activeTargetHwnd&&!isMoveSizing&&
             (targetInForeground||!hostCovered)&&HostVisible(host);
+    }
+    static int ReadThumb(int[] stripe,int width,int height,double range){
+        int start=0,run=0,longest=0,top=-1;
+        if(range<=0||height<64)return -1;
+        int votes=Math.Max(1,(width+1)/2);
+        for(int y=0,i=0;y<height;y++){
+            int count=0;
+            for(int x=0;x<width;x++){
+                int c=stripe[i++];
+                int b=c&255,g=(c>>8)&255,r=(c>>16)&255;
+                if(g>=110 && Math.Abs(r-g)<42 && Math.Abs(b-g)<42) count++;
+            }
+            if(count>=votes){
+                if(run==0)start=y;
+                if(++run>longest){longest=run;top=start;}
+            }else run=0;
+        }
+        double nominal=height*(double)height/(height+range);
+        // History expansion changes thumb length. Reacquire the range via UIA before mapping it.
+        if(longest<22 || Math.Abs(longest-nominal)>Math.Max(5,nominal*.035))return -1;
+        double center=top+.5*longest-.5*height;
+        int offset=(int)Math.Round(range*.5+center*height/longest);
+        return Math.Max(0,Math.Min((int)Math.Round(range),offset));
+    }
+    // Lifetime tied to the tracking thread. No labels, titles or captures are retained.
+    sealed class Gutter : IDisposable {
+        readonly LayeredSurface swatch=new LayeredSurface();
+        int[] strip;
+        public void Dispose(){swatch.Dispose();}
+        static bool Exposed(IntPtr host,Rectangle r){
+            for(int y=r.Top+1;y<r.Bottom;y+=Math.Max(1,r.Height/8))
+                if(GetAncestor(WindowFromPoint(new Point(r.Left+2,y)),2)!=host)return false;
+            return true;
+        }
+        public int Sample(RailBasis b){
+            if(b==null || b.Host==IntPtr.Zero || b.Host!=activeTargetHwnd || b.Span<=0 ||
+               b.Epoch!=Interlocked.Read(ref layoutEpoch))return -1;
+            var r=b.Track;
+            if(r.Width<90 || Rectangle.Intersect(b.Area,r).Height<r.Height-8)return -1;
+            int h=r.Height;
+            if(h<=64||h>8192)return -1;
+            float dpi=sideEngine.DpiScale;
+            int w=5,x=r.Right-(int)Math.Round(5.4*dpi)-2;
+            Rectangle sliver=new Rectangle(x,r.Top,w,h);
+            if(!ClearOfOtherWindows(b.Host,sliver) || !Exposed(b.Host,sliver))return -1;
+            swatch.Ensure(w,h);
+            if(strip==null||strip.Length!=w*h)strip=new int[w*h];
+            try {
+                IntPtr dc=GetDC(IntPtr.Zero);if(dc==IntPtr.Zero)return -1;
+                bool ok;
+                try{ ok=BitBlt(swatch.Hdc,0,0,w,h,dc,x,r.Top,0x00cc0020);GdiFlush(); }
+                finally{ReleaseDC(IntPtr.Zero,dc);}
+                if(!ok||activeTargetHwnd!=b.Host||!Exposed(b.Host,sliver))return -1;
+                Marshal.Copy(swatch.Bits,strip,0,strip.Length);
+                return ReadThumb(strip,w,h,b.Span);
+            } finally {
+                Array.Clear(strip,0,strip.Length);swatch.Clear();
+            }
+        }
     }
     static bool SlideTo(RailBasis b,int position,long epoch,out SidebarSnapshot snap,out bool moved){
         snap=null;moved=false;
@@ -344,8 +407,10 @@ partial class Arc
     }
     void SideTrackLoop(){
         bool active=false;
-        double deadline=0;long nextRest=0,nextFoldScan=0;
+        double deadline=0;long nextFoldScan=0;
+        int previousRate=0;
         long verifyAt=0;
+        using(var gutter=new Gutter())
         using(var timer=new TickWait())
         while(running){
             try{
@@ -366,13 +431,27 @@ partial class Arc
                     Interlocked.Exchange(ref refreshAfterScroll,1);scanWake.Set();
                 }
                 active=hot;
-                if(!hot && now<nextRest){sideTrackWake.WaitOne((int)Math.Min(110,nextRest-now));continue;}
+                var config=Fx;
+                int rate=config.RailHz;
+                if(!hot&&!config.FixedRail){
+                    bool warm=config.KeepRailWarm||cachedLayout.SidebarZone.Contains(Cursor.Position);
+                    rate=warm?Math.Min(rate,120):15;
+                }
+                if(previousRate!=rate){previousRate=rate;deadline=0;lastProbeAt=0;}
+                double interval=1000.0/rate;
                 double tick=Clock.Elapsed.TotalMilliseconds;
                 bool moved=false,success=true;SidebarSnapshot snap=null;
                 var rail=basis;
                 ScrollPosition pos=new ScrollPosition();
-                bool acquired=rail!=null&&rail.Host==activeTargetHwnd&&rail.Container==cachedSidebarContainer&&
-                    ReadPosition(rail.Container,out pos);
+                bool valid=rail!=null&&rail.Host==activeTargetHwnd&&rail.Container==cachedSidebarContainer;
+                // During motion follow the visible thumb. At rest use native metrics to remove rounding drift.
+                int pixel=-1;
+                if(hot&&valid){
+                    try{pixel=gutter.Sample(rail);}catch(System.Runtime.InteropServices.ExternalException){}
+                    if(pixel>=0)Interlocked.Increment(ref pixelSamples);
+                    else Interlocked.Increment(ref pixelFallbacks);
+                }
+                bool acquired=valid&&(pixel>=0||ReadPosition(rail.Container,out pos));
                 Interlocked.Exchange(ref barSampleUs,(long)((Clock.Elapsed.TotalMilliseconds-tick)*1000));
                 if(rail!=null&&!acquired)Interlocked.Increment(ref barLost);
                 if(Monitor.TryEnter(sideUiaLock)){
@@ -380,7 +459,9 @@ partial class Arc
                         long epoch=Interlocked.Read(ref layoutEpoch);
                         if(rail!=basis||!TrackableRail(activeTargetHwnd)||Interlocked.Read(ref foldReadyAt)>now)continue;
                         bool used=false;
-                        if(acquired){
+                        if(pixel>=0)used=SlideTo(rail,pixel,epoch,out snap,out moved);
+                        else if(acquired){
+                            rail.Track=pos.Track;
                             if(Math.Abs(pos.Span-rail.Span)>2){
                                 Interlocked.Increment(ref rangeChanges);
                                 RebindRail();
@@ -393,7 +474,7 @@ partial class Arc
                             verifyAt=now+150;
                             success=DirectStep(epoch,used,out snap,out moved);
                         }
-                        Interlocked.Exchange(ref barLive,used?1:0);
+                        Interlocked.Exchange(ref barLive,used&&pixel<0?1:0);
                     }
                     finally{Monitor.Exit(sideUiaLock);}
                     if(snap!=null){PublishSidebarSnapshot(snap);QueueSidePaint();}
@@ -402,12 +483,16 @@ partial class Arc
                 if(moved){
                     ExtendSidebarScrollWindow(250);active=hot=true;
                 }
-                if(!hot){deadline=0;lastProbeAt=0;nextRest=now+(targetInForeground||cachedLayout.SidebarZone.Contains(Cursor.Position)?32:110);continue;}
+                if(!hot&&rate==15){
+                    deadline=0;lastProbeAt=0;
+                    sideTrackWake.WaitOne(Math.Max(1,(int)Math.Round(interval-(Clock.Elapsed.TotalMilliseconds-tick))));
+                    continue;
+                }
                 if(lastProbeAt==0){sampleStart=tick;samples=0;}
                 lastProbeAt=tick;
                 if(++samples>=24){Interlocked.Exchange(ref lastTrackMicros,(long)((tick-sampleStart)*1000/(samples-1)));sampleStart=tick;samples=1;}
                 Interlocked.Exchange(ref sampleMicros,(long)((Clock.Elapsed.TotalMilliseconds-tick)*1000));
-                deadline=deadline<tick-SideTrackIntervalMs?tick+SideTrackIntervalMs:deadline+SideTrackIntervalMs;
+                deadline=deadline<tick-interval?tick+interval:deadline+interval;
                 timer.Until(deadline-Clock.Elapsed.TotalMilliseconds);
             }catch{deadline=0;sideTrackWake.WaitOne(24);}
         }

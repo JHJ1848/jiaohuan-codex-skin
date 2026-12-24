@@ -109,10 +109,57 @@ partial class Arc
         }
     }
 
+    // Render clock, in ms. An asynchronous layer may arrive several frames after the editor.
+    // Its first valid surface must still be transparent. Ordinary per-panel updates never arm it.
+    sealed class ReturnFade {
+        internal const int Duration=330;
+        int from,to=255;
+        long armed=-1,started=-1;
+        public int Alpha=255;
+        public bool Running {get{return started>=0;}}
+        public void Arm(long now){
+            armed=now;started=-1;Alpha=0;
+        }
+        public void FirstFrame(long now){
+            if(armed<0)return;
+            // A feature first enabled long after the return should not inherit an old transition.
+            if(now-armed>600)Alpha=255;
+            else To(now,255);
+            armed=-1;
+        }
+        // Reverse in place when the preview is closed before a fade has finished.
+        public void To(long now,int target){
+            armed=-1;from=Alpha;to=target;started=now;
+        }
+        public void Advance(long now){
+            if(started<0)return;
+            double x=(now-started)/(double)Duration;
+            if(x>=1){Alpha=to;started=-1;return;}
+            if(x>0)Alpha=(int)Math.Round(from+(to-from)*x*x*(3-2*x));
+        }
+        public int Apply(int blend){
+            if(Alpha==255)return blend;
+            int a=(((blend>>16)&255)*Alpha+127)/255;
+            return (blend&~0xff0000)|(a<<16);
+        }
+    }
+
     sealed class OverlayPane : Form
     {
         readonly LayeredSurface surface = new LayeredSurface();
         public int Blend = BLEND_PREMUL_255;
+        public readonly ReturnFade Fade=new ReturnFade();
+        public volatile int PresentedAlpha=255;
+        int lastBlend;
+        // Reuse the original DIB for static rows, dust, or a background still awaiting
+        // a worker frame. Do not regenerate textures or move a window during a fade.
+        public void FlushFade(){
+            int blend=Fade.Apply(Blend);
+            if(blend==lastBlend||!Visible||surface.Hdc==IntPtr.Zero)return;
+            Rectangle actual=GetWindowScreenRect(Handle);
+            if(actual.Width!=surface.Width||actual.Height!=surface.Height)return;
+            Submit(actual,blend);
+        }
         Rectangle lastBounds = Rectangle.Empty;
 
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -154,32 +201,27 @@ partial class Arc
             drawAction(surface.Graphics, surface);
             surface.Graphics.Flush();
 
-            var pt = bounds.Location;
-            var sz = bounds.Size;
-            var zero = Point.Empty;
-            int blend = Blend;
-            bool ok = UpdateLayeredWindow(Handle, IntPtr.Zero, ref pt, ref sz, surface.Hdc, ref zero, 0, ref blend, ULW_ALPHA);
-            if (ok)
-            {
-                if (!Visible) { Show(); stackDirty=true; }
-                lastBounds = bounds;
-            }
-            return ok;
+            Fade.FirstFrame(Clock.ElapsedMilliseconds);
+            return Submit(bounds,Fade.Apply(Blend));
         }
 
         public bool RepositionOnly(Rectangle bounds)
         {
             if (surface.Hdc == IntPtr.Zero || bounds.Size != new Size(surface.Width, surface.Height)) return false;
-            if (bounds == lastBounds && Visible) return true;
-            var pt = bounds.Location;
-            var sz = bounds.Size;
-            var zero = Point.Empty;
-            int blend = Blend;
-            bool ok = UpdateLayeredWindow(Handle, IntPtr.Zero, ref pt, ref sz, surface.Hdc, ref zero, 0, ref blend, ULW_ALPHA);
-            if (ok)
-            {
-                if (!Visible) { Show(); stackDirty=true; }
-                lastBounds = bounds;
+            Fade.FirstFrame(Clock.ElapsedMilliseconds);
+            int blend=Fade.Apply(Blend);
+            if (bounds == lastBounds && Visible && blend==lastBlend) return true;
+            return Submit(bounds,blend);
+        }
+
+        bool Submit(Rectangle bounds,int blend)
+        {
+            var pt=bounds.Location;var sz=bounds.Size;var zero=Point.Empty;
+            bool ok=UpdateLayeredWindow(Handle,IntPtr.Zero,ref pt,ref sz,surface.Hdc,ref zero,0,ref blend,ULW_ALPHA);
+            if(ok){
+                lastBlend=blend;PresentedAlpha=(blend>>16)&255;
+                if(!Visible){Show();stackDirty=true;}
+                lastBounds=bounds;
             }
             return ok;
         }

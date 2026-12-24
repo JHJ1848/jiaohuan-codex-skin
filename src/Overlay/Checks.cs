@@ -25,6 +25,40 @@ partial class Arc
     {
         var failures = new List<string>();
         PhraseMenu.CheckLayout(failures);
+        var fade=new ReturnFade();
+        const int baseBlend=0x015a0000;
+        if(fade.Apply(baseBlend)!=baseBlend)failures.Add("Unexpected fade before a return");
+        fade.Arm(500);
+        fade.FirstFrame(580); // the worker delivered this layer late
+        int priorAlpha=-1;
+        for(int ms=0;ms<=ReturnFade.Duration;ms++){
+            fade.Advance(580+ms);
+            int alpha=(fade.Apply(baseBlend)>>16)&255;
+            if(alpha<priorAlpha||alpha>90||(ms==0&&alpha!=0)||
+               (ms==ReturnFade.Duration/2&&Math.Abs(alpha-45)>1)){
+                failures.Add("Non-monotonic return opacity");break;
+            }
+            priorAlpha=alpha;
+        }
+        if(fade.Running||fade.Apply(baseBlend)!=baseBlend)failures.Add("Return did not restore layer opacity");
+        fade.Arm(900);fade.FirstFrame(900);fade.Advance(940);
+        fade.Arm(946);fade.FirstFrame(949);
+        if(fade.Alpha!=0)failures.Add("Interrupted return flashed");
+        fade.Arm(1200);fade.FirstFrame(2200);
+        if(fade.Alpha!=255)failures.Add("Stale return affected late settings change");
+        fade.To(2300,0);
+        fade.Advance(2300+ReturnFade.Duration/2);
+        int halfway=fade.Alpha;
+        fade.To(2300+ReturnFade.Duration/2,255);
+        if(Math.Abs(halfway-128)>1||fade.Alpha!=halfway)failures.Add("Discontinuous fade reversal");
+        fade.Advance(2300+2*ReturnFade.Duration);
+        fade.To(3100,0);
+        for(int ms=0,prior=255;ms<=ReturnFade.Duration;ms++){
+            fade.Advance(3100+ms);
+            if(fade.Alpha>prior){failures.Add("Exit opacity increased");break;}
+            prior=fade.Alpha;
+        }
+        if(fade.Alpha!=0||fade.Running)failures.Add("Exit did not reach transparency");
         var budget=new FrameBudget();
         for(int i=0;i<10;i++)budget.Next(32);
         if(budget.Hz!=120)failures.Add("Transient stall caused quality loss");
@@ -75,7 +109,42 @@ partial class Arc
         ApplyMainPanel(split,primary);
         if(split.TopChromeBounds.Right>1857||split.TopChromeBounds.Left!=542||split.HeaderLineY!=122||
            !primary.Contains(IrisBox(split)))failures.Add("Main panel bounds");
+        var core=IrisBox(split);
+        var moonArea=EclipseBox(split,core,true);
+        if(!primary.Contains(moonArea)||moonArea.Width<=EclipseBox(split,core,false).Width||
+           moonArea.Left+moonArea.Width/2!=core.Left+core.Width/2||moonArea.Top+moonArea.Height/2!=core.Top+core.Height/2)
+            failures.Add("Lunar field bounds");
         var cfg=new FxConfig();
+        var eclipseClock=new EclipseClock();
+        var still=new EyeMotion();
+        cfg.Halo.On=false;
+        eclipseClock.Step(0,still,0,cfg,true);
+        eclipseClock.Step(.1,still,0,cfg,true);
+        if(eclipseClock.Orbit<=0||eclipseClock.Light!=0||eclipseClock.Phase!=0)
+            failures.Add("Lunar rotation depends on a running halo");
+        // Compare two real composited frames, including all three tracks and a protected text stripe.
+        const int span=352;
+        var backdrop=new PaperMask();
+        var sample=new PaperJob{Config=cfg,Diameter=160,Moon=true,Light=1,Shock=1};
+        var frameA=new int[span*span];var frameB=new int[span*span];
+        var clear=new int[span*span];
+        cfg.Halo.On=sample.Rays=true;
+        backdrop.Compose(frameA,span,null,sample);
+        sample.Phase=sample.Orbit=.5;
+        backdrop.Compose(frameB,span,null,sample);
+        int[] changes=new int[4];
+        for(int i=0;i<frameA.Length;i++){
+            if(frameA[i]==frameB[i])continue;
+            double x=i%span+.5-span/2,y=i/span+.5-span/2;
+            double radius=Math.Sqrt(x*x+y*y)*512/sample.Diameter;
+            if(radius<45){failures.Add("Lunar pupil shifted");break;}
+            for(int ring=0;ring<3;ring++)if(Math.Abs(radius-84-ring*65)<28)changes[ring]++;
+            if(radius>260)changes[3]++;
+        }
+        if(Array.Exists(changes,c=>c<50))failures.Add("Frozen lunar orbit or corona");
+        for(int i=0;i<clear.Length;i+=11)clear[i]=0xdddddd;
+        backdrop.Protect(clear,frameB,0,frameA);
+        for(int i=0;i<clear.Length;i+=11)if(frameB[i]!=0){failures.Add("Lunar mask over text");break;}
         for(int i=0;i<5;i++){
             cfg.Ring.Style=i;
             var serializer=new System.Runtime.Serialization.Json.DataContractJsonSerializer(typeof(FxConfig));
@@ -88,6 +157,9 @@ partial class Arc
         }
         if (DustProgress(59.9)!=0 || DustProgress(60)!=0 || DustProgress(330)!=.5f || DustProgress(600)!=1 || DustProgress(660)!=1)
             failures.Add("Idle dust progression failed");
+        if(!PersistentModel("GPT-6.3 Astra \u00a0 Persistent")||PersistentModel("Persistent")||
+           PersistentModel("GPT-6.3 Astra 中")||PersistentModel("处理中 0秒")||PersistentModel("GPT-6.3 Astra Persistent off"))
+            failures.Add("Selected persistent model label");
         if (PowerLevel("High effort Max")!=5 || PowerLevel("extra high")!=4 || PowerLevel("高")!=3 || PowerLevel("auto")!=0)
             failures.Add("Reasoning effort display labels");
         for(int l=0;l<=5;l++)

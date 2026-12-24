@@ -200,10 +200,8 @@ partial class Arc
 
     sealed class PaperMask {
         readonly Dictionary<int,int> hist=new Dictionary<int,int>();
-        int[] oldPigment;
         public int allowed;
         public int dominant;
-        public void Reset(){oldPigment=null;}
         static bool CloseByte(int a,int b){return a-b<=1 && b-a<=1;}
         static bool Same(int a,int b){
             return a==b || (CloseByte(a&255,b&255)&&CloseByte((a>>8)&255,(b>>8)&255)&&CloseByte((a>>16)&255,(b>>16)&255));
@@ -212,10 +210,10 @@ partial class Arc
         // readback includes the layer itself. Never retain any client pixels.
         static int PigmentOver(int baseRgb,int p){
             int a=(int)((uint)p>>24);
-            int inv=255-(a*Pigment+127)/255;
-            int r=(((baseRgb>>16)&255)*inv+((p>>16)&255)*Pigment+127)/255;
-            int g=(((baseRgb>>8)&255)*inv+((p>>8)&255)*Pigment+127)/255;
-            int b=((baseRgb&255)*inv+(p&255)*Pigment+127)/255;
+            int inv=255-a;
+            int r=(((baseRgb>>16)&255)*inv+((p>>16)&255)*255+127)/255;
+            int g=(((baseRgb>>8)&255)*inv+((p>>8)&255)*255+127)/255;
+            int b=((baseRgb&255)*inv+(p&255)*255+127)/255;
             return (r<<16)|(g<<8)|b;
         }
         public int FindBackground(int[] source,int span) {
@@ -237,67 +235,75 @@ partial class Arc
             hist.Clear();
             return most>=Math.Max(8,asked/6)?which:-1;
         }
-        // A shared radial map is evaluated only for a fully open, working eye.
-        static byte[] rays;
-        static byte[] RayMap(){
-            if(rays!=null)return rays;
-            var map=new byte[512*512];
-            for(int y=0;y<512;y++)for(int x=0;x<512;x++){
-                double dx=x-255.5,dy=y-255.5,r=Math.Sqrt(dx*dx+dy*dy)/256;
-                double a=Math.Atan2(dy,dx);
-                double spokes=.58+.23*Math.Sin(17*a+r*2)+.13*Math.Sin(43*a-r*3)+.06*Math.Sin(81*a);
-                map[y*512+x]=(byte)(Math.Min(1,Math.Max(0,1-Math.Abs(r-.63)*2.8))*spokes*255);
-            }
-            return rays=map;
-        }
-        public void Paint(int[] source,int[] dest,int span,int[] motif,double degrees,int bg,PaperJob job){
-            bool glow=job.Rays;
-            var halo=job.Config.Halo;
+        EclipseField field;
+        int[] corePixels,moonPixels;
+        int lastFrame=-1,lastDiameter,lastAlpha,lastPalette;
+        double lastAngle;
+        void PrepareCore(int[] motif,PaperJob job,double degrees,int alpha){
             var eye=job.Config.Eye;
-            var map=glow?RayMap():null;
-            int light=glow?(int)((.72+.28*Math.Sin(job.Phase))*halo.Bright*86):0;
-            int tint=FxRgb(0xff0710,halo);
-            int gain=glow?(int)(65536/halo.Size):0;
-            allowed=0;dominant=bg;
-            if(bg<0){Array.Clear(dest,0,dest.Length);Reset();return;}
-            if(oldPigment==null||oldPigment.Length!=dest.Length)oldPigment=new int[dest.Length];
-            double angle=degrees*(Math.PI/180.0);
-            double factor=512d/span;
-            int dx=(int)Math.Round(Math.Cos(angle)*factor*65536);
-            int dy=(int)Math.Round(Math.Sin(angle)*factor*65536);
-            int left=(256<<16)-(dx+dy)*(span-1)/2;
-            int top=(256<<16)-(dx-dy)*(span-1)/2;
-            for(int y=0,index=0;y<span;y++,left+=dy,top+=dx){
+            int size=job.Diameter;
+            int frame=job.Moon?57:job.Index;
+            if(job.Moon)degrees=0;
+            if(lastFrame==frame&&lastAngle==degrees&&lastDiameter==size&&lastPalette==eye.Palette&&lastAlpha==alpha)return;
+            if(corePixels==null||corePixels.Length!=size*size)corePixels=new int[size*size];
+            if(job.Moon)motif=moonPixels??(moonPixels=LunarDisc());
+            lastFrame=frame;lastAngle=degrees;lastDiameter=size;lastPalette=eye.Palette;lastAlpha=alpha;
+            double angle=degrees*(Math.PI/180.0),factor=512d/size;
+            int dx=(int)Math.Round(Math.Cos(angle)*factor*65536),dy=(int)Math.Round(Math.Sin(angle)*factor*65536);
+            int left=(256<<16)-(dx+dy)*(size-1)/2,top=(256<<16)-(dx-dy)*(size-1)/2;
+            for(int y=0,i=0;y<size;y++,left+=dy,top+=dx){
                 int u=left,v=top;
-                for(int x=0;x<span;x++,index++,u+=dx,v-=dy){
-                    int c=source[index]&0xffffff;
-                    int prev=oldPigment[index]; int pixel=0;
-                    if((uint)u<(512u<<16) && (uint)v<(512u<<16) &&
-                       (c==bg || (prev!=0 && Same(c,PigmentOver(bg,prev))))){
+                for(int x=0;x<size;x++,i++,u+=dx,v-=dy){
+                    int pixel=0;
+                    if((uint)u<(512u<<16)&&(uint)v<(512u<<16)){
                         pixel=motif[(v>>16)*512+(u>>16)];
-                        if(pixel!=0 && eye.Palette!=0)pixel=(pixel&unchecked((int)0xff000000))|FxRgb(pixel,eye);
-                        if(glow){
-                            int mx=256+((((u>>16)-256)*gain)>>16),my=256+((((v>>16)-256)*gain)>>16);
-                            if((uint)mx<512&&(uint)my<512){
-                                int add=map[my*512+mx]*light>>8;
-                                if(add>0){
-                                    int a=Math.Max(add,(int)((uint)pixel>>24));
-                                    int red=Math.Min(a,((pixel>>16)&255)+((tint>>16)*add>>8));
-                                    int green=Math.Min(a,((pixel>>8)&255)+(((tint>>8)&255)*add>>8));
-                                    int blue=Math.Min(a,(pixel&255)+((tint&255)*add>>8));
-                                    pixel=(a<<24)|(red<<16)|(green<<8)|blue;
-                                }
-                            }
-                        }
-                        if(pixel!=0)allowed++;
+                        if(pixel!=0&&eye.Palette!=0)pixel=(pixel&unchecked((int)0xff000000))|FxRgb(pixel,eye);
                     }
-                    oldPigment[index]=pixel;dest[index]=pixel;
+                    corePixels[i]=Fade(pixel,alpha);
                 }
+            }
+        }
+        static int Fade(int p,int alpha){
+            if(p==0)return 0;
+            return (((int)((uint)p>>24)*alpha+127)/255<<24)|(((((p>>16)&255)*alpha+127)/255)<<16)|
+                (((((p>>8)&255)*alpha+127)/255)<<8)|(((p&255)*alpha+127)/255);
+        }
+        // Compose into an exclusively owned buffer while the desktop readback is in progress.
+        public void Compose(int[] dest,int span,int[] motif,PaperJob job){
+            int alpha=(int)Math.Round(26*job.Config.Eye.Bright);
+            bool glow=job.Rays;
+            PrepareCore(motif,job,job.Angle,alpha);
+            if(glow){
+                if(field==null)field=new EclipseField();
+                field.Prepare(job,span);
+            }
+            int size=job.Diameter,start=(span-size)/2;
+            Array.Clear(dest,0,dest.Length);
+            for(int y=0;y<size;y++)Array.Copy(corePixels,y*size,dest,(start+y)*span+start,size);
+            // Keep the crater texture and tracks stationary. Composite the orbits
+            // into the new frame before masking text, not into the cached core.
+            if(job.Moon)LunarOrbits.Draw(dest,span,size,job.Orbit);
+            if(!glow)return;
+            for(int i=0;i<dest.Length;i++){
+                int corona=field.Sample(i);
+                if(corona!=0)dest[i]=EclipseField.Over(corona,dest[i]);
+            }
+            field.Embers(job,dest,span);
+        }
+        public void Protect(int[] source,int[] dest,int bg,int[] previous,int previousAlpha=255){
+            allowed=0;dominant=bg;
+            if(bg<0){Array.Clear(dest,0,dest.Length);return;}
+            for(int i=0;i<dest.Length;i++){
+                if(dest[i]==0)continue;
+                int c=source[i]&0xffffff;
+                if(c!=bg&&(previous==null||previous[i]==0||!Same(c,PigmentOver(bg,
+                    previousAlpha==255?previous[i]:Fade(previous[i],previousAlpha)))))dest[i]=0;
+                else allowed++;
             }
         }
     }
     sealed class PaperJob {
-        public IntPtr Host;public Rectangle Area,Margin;public int Index;public double Angle,Phase; public bool Rays;public FxConfig Config;
+        public IntPtr Host;public Rectangle Area,Margin;public int Index,Diameter;public double Angle,Phase,Orbit,Light,Shock; public bool Rays,Moon;public FxConfig Config;
     }
     sealed class PaperResult {
         public PaperJob Job;public int[] Pixels;public int Coverage;
@@ -306,7 +312,21 @@ partial class Arc
     readonly AutoResetEvent paperWake=new AutoResetEvent(false);
     volatile PaperJob paperGoal;
     volatile PaperResult paperReady;
-    int[] sparePaper;
+    // One producer. Reuse a third buffer if the UI has not submitted the ready frame.
+    // Holding on to just one spare loses a multi-megabyte surface on every skipped frame.
+    sealed class PaperBuffers {
+        readonly int[][] buffers=new int[3][];
+        int size;
+        public int[] Rent(int count,PaperResult pending,PaperResult shown){
+            if(count!=size){Array.Clear(buffers,0,buffers.Length);size=count;}
+            for(int i=0;i<buffers.Length;i++){
+                var b=buffers[i];
+                if(b==null)return buffers[i]=new int[count];
+                if((pending==null||pending.Pixels!=b)&&(shown==null||shown.Pixels!=b))return b;
+            }
+            throw new InvalidOperationException("All paper buffers are in use.");
+        }
+    }
     bool irisEnabled=Skin.LocalArt;
     int maskCoverage;
     int paperFault;
@@ -324,56 +344,79 @@ partial class Arc
 
     IntPtr eyeHost;
     readonly EyeMotion eye=new EyeMotion();
+    readonly EclipseClock eclipse=new EclipseClock();
+    double nextRayAt;
+    long rayPresents,orbitPresents,rayWorkerUs;
+    // 580px maximum core with room for a 2.2R lunar corona.
+    const int MaxPaperWidth=1276;
+    static Rectangle EclipseBox(Scene sc,Rectangle core,bool moon){
+        int x=core.Left+core.Width/2,y=core.Top+core.Width/2;
+        int top=Math.Max(sc.ChatPanelRect.Top,Math.Max(sc.HeaderLineY+28,sc.MenuBarLineY+44));
+        var panel=Rectangle.Intersect(sc.ClientRect,sc.ChatPanelRect);
+        int left=Math.Max(panel.Left,sc.EditorRect.Left),right=Math.Min(panel.Right,sc.EditorRect.Right);
+        int room=Math.Min(Math.Min(x-left,right-x),Math.Min(y-Math.Max(panel.Top,top),Math.Min(panel.Bottom,sc.EditorRect.Top-T-8)-y));
+        int requested=(core.Width*(moon?110:95)+99)/100;
+        int half=Math.Max(core.Width/2,Math.Min(room,Math.Min(MaxPaperWidth/2,requested)));
+        var area=new Rectangle(x-half,y-half,2*half,2*half);
+        return sc.ClientRect.Contains(area)&&sc.ChatPanelRect.Contains(area)?area:core;
+    }
     void PaperWorker(){
         int[] local=null;
         var mask=new PaperMask();
-        Rectangle last=Rectangle.Empty;
+        var buffers=new PaperBuffers();
         using(var canvas=new CanvasTone())
         using(var swatch=new LayeredSurface()){
             while(running){
                 if(!paperWake.WaitOne(200))continue;
                 if(!running)break;
                 var job=paperGoal;
-                if(job==null || irisFrames==null || job.Host!=activeTargetHwnd){mask.Reset();continue;}
+                if(job==null || irisFrames==null || job.Host!=activeTargetHwnd)continue;
                 int width=job.Area.Width;
-                if(width<=0||width>636)continue;
+                if(width<=0||width>MaxPaperWidth)continue;
                 bool ok=false;
+                double started=Clock.Elapsed.TotalMilliseconds;
                 try {
                     if(!ClearOfOtherWindows(job.Host,job.Area)){
                         // Keep a previously verified background under a covering window.
                         // Never sample the other app or reuse a different layout.
-                        paperFault=1;mask.Reset();continue;
+                        paperFault=1;continue;
                     }
-                    if(last!=job.Area){mask.Reset();last=job.Area;}
                     int edge=canvas.Read(job);
                     swatch.Ensure(width,width);
                     int count=width*width;
                     if(local==null||local.Length!=count)local=new int[count];
-                    IntPtr dc=GetDC(IntPtr.Zero);
-                    if(dc==IntPtr.Zero)continue;
-                    try{
-                        ok=BitBlt(swatch.Hdc,0,0,width,width,dc,job.Area.X,job.Area.Y,0x00cc0020);
-                        GdiFlush();
-                    }finally{ReleaseDC(IntPtr.Zero,dc);}
-                    if(!ok||!ClearOfOtherWindows(job.Host,job.Area)){paperFault=2;mask.Reset();continue;}
-                    Marshal.Copy(swatch.Bits,local,0,count);
-                    // If a real margin exists but is obscured, do not guess
-                    // from bubble pixels. Only use the centre fallback in a
-                    // genuinely edgeless view.
-                    int bg=!job.Margin.IsEmpty?edge:mask.FindBackground(local,width);
-                    if(bg!=paperBase)mask.Reset();
-                    marginConfirmed=edge>=0;paperBase=bg;
                     int[] outp;
-                    lock(paperLock){outp=sparePaper;sparePaper=null;}
-                    if(outp==null||outp.Length!=count)outp=new int[count];
-                    mask.Paint(local,outp,width,irisFrames.Frame(job.Index),job.Angle,bg,job);
+                    lock(paperLock)outp=buffers.Rent(count,paperReady,lastPaperPaint);
+                    var art=job.Moon?null:irisFrames.Frame(job.Index);
+                    var previous=lastPaperPaint;
+                    int previousAlpha=irisPane.PresentedAlpha;
+                    // One in-flight frame at most. The compute task never touches the captured pixels.
+                    System.Threading.Tasks.Task compose=null;
+                    if(job.Rays)compose=System.Threading.Tasks.Task.Run(()=>mask.Compose(outp,width,art,job));
+                    try{
+                        IntPtr dc=GetDC(IntPtr.Zero);
+                        if(dc==IntPtr.Zero)continue;
+                        try{
+                            ok=BitBlt(swatch.Hdc,0,0,width,width,dc,job.Area.X,job.Area.Y,0x00cc0020);
+                            GdiFlush();
+                        }finally{ReleaseDC(IntPtr.Zero,dc);}
+                        if(!ok||!ClearOfOtherWindows(job.Host,job.Area)){paperFault=2;continue;}
+                        Marshal.Copy(swatch.Bits,local,0,count);
+                    }finally{if(compose!=null)compose.Wait();}
+                    if(compose==null)mask.Compose(outp,width,art,job);
+                    // A completed frame may be skipped before presentation. Only compare
+                    // the capture with a submitted surface from the same host and bounds.
+                    int bg=!job.Margin.IsEmpty?edge:mask.FindBackground(local,width);
+                    int[] prior=previous!=null&&previous.Job.Host==job.Host&&previous.Job.Area==job.Area&&bg==paperBase
+                        ?previous.Pixels:null;
+                    marginConfirmed=edge>=0;paperBase=bg;
+                    mask.Protect(local,outp,bg,prior,previousAlpha);
+                    if(job.Rays||job.Moon)Interlocked.Exchange(ref rayWorkerUs,(long)((Clock.Elapsed.TotalMilliseconds-started)*1000));
                     paperFault=bg>=0?0:3;
                     lock(paperLock){
-                        var old=paperReady;
-                        if(old!=null)sparePaper=old.Pixels;
                         paperReady=new PaperResult{Job=job,Pixels=outp,Coverage=mask.allowed*100/count};
                     }
-                }catch{paperFault=4;paperReady=null;mask.Reset();}
+                }catch{paperFault=4;paperReady=null;}
                 finally{
                     if(local!=null)Array.Clear(local,0,local.Length);
                     swatch.Clear();
@@ -389,19 +432,30 @@ partial class Arc
         bool changedHost=eyeHost!=activeTargetHwnd;
         eyeHost=activeTargetHwnd;
         eye.Step(t,sc.Busy,sc.Idle&&!sc.Busy);
-        bool lit=sc.Busy&&eye.frame==56&&Fx.Halo.On&&Fx.Halo.Bright>0;
-        if(paperGoal!=null && paperGoal.Rays!=lit)lastPaperDispatch=-1;
-        if(changedHost||box!=lastEyeBox){
+        bool moon=Fx.Eye.Style==1||(Fx.Eye.Style==0&&sc.Persistent);
+        eclipse.Step(t,eye,sc.Persistent?0:sc.Effort,Fx,moon);
+        bool lit=eclipse.Light>0&&Fx.Halo.On&&Fx.Halo.Bright>0;
+        bool animate=lit||moon;
+        var core=box;
+        if(lit)box=EclipseBox(sc,core,moon);
+        if(paperGoal!=null && (paperGoal.Rays!=lit||paperGoal.Moon!=moon))lastPaperDispatch=-1;
+        if(changedHost||box!=lastEyeBox&&(!irisPane.Visible||box.Left+box.Width/2!=lastEyeBox.Left+lastEyeBox.Width/2||box.Top+box.Height/2!=lastEyeBox.Top+lastEyeBox.Height/2)){
             irisPane.HideSafe();lastEyeBox=box;lastPaperDispatch=-1;
         }
         // The layer stays attached. A scroll only raises the mask refresh rate.
         bool scrolling=Clock.ElapsedMilliseconds<Interlocked.Read(ref paperScrollUntil);
-        if(t-lastPaperDispatch>=(scrolling?.032:eye.Moving?.024:lit?.08:eye.busy?.17:.30)){
-            paperGoal=new PaperJob{Host=eyeHost,Area=box,Margin=PaperMargin(sc,box),Index=eye.frame,Angle=eye.Rotation,Config=Fx,Rays=lit,Phase=lit?t*Fx.Halo.Speed*1.55:0};
+        if(animate?(lastPaperDispatch<0||t>=nextRayAt-.0004):t-lastPaperDispatch>=(scrolling?.032:eye.Moving?.024:eye.busy?.17:.30)){
+            if(animate){
+                double step=1.0/Fx.Eclipse.Hz;
+                nextRayAt=(lastPaperDispatch<0||nextRayAt<t-step?t:nextRayAt)+step;
+            }
+            paperGoal=new PaperJob{Host=eyeHost,Area=box,Diameter=core.Width,Margin=PaperMargin(sc,core),Index=eye.frame,Angle=eye.Rotation,Config=Fx,Moon=moon,Rays=lit,Orbit=eclipse.Orbit,Phase=eclipse.Phase,Light=eclipse.Light,Shock=eclipse.Shock};
             lastPaperDispatch=t;paperWake.Set();
         }
         var img=paperReady;
         if(img==null || (img.Job.Rays&&!lit) || img.Job.Area!=box || img.Job.Host!=eyeHost || img.Coverage==0) {
+            if(!changedHost&&irisPane.Visible&&img!=null&&img.Job.Host==eyeHost&&img.Job.Area==lastEyeBox&&
+                img.Job.Area!=box&&img.Job.Diameter==core.Width&&paperFault==0&&t-lastPaperDispatch<.25)return;
             if(!changedHost&&irisPane.Visible&&Clock.ElapsedMilliseconds<eyeCarryUntil&&paperFault!=1&&paperFault!=2)return;
             if(irisPane.Visible)irisPane.HideSafe();
             lastPaperPaint=null;
@@ -410,14 +464,17 @@ partial class Arc
         if(lastPaperPaint==img&&irisPane.Visible)return;
         lock(paperLock){
             if(img!=paperReady)return;
-            irisPane.Blend=0x01000000|(Pigment<<16);
-            irisPane.Present(box,delegate(Graphics g,LayeredSurface surf){
+            irisPane.Blend=BLEND_PREMUL_255;lastEyeBox=box;
+            bool submitted=irisPane.Present(box,delegate(Graphics g,LayeredSurface surf){
                 Marshal.Copy(img.Pixels,0,surf.Bits,img.Pixels.Length);
             });
+            if(!submitted)return;
+            if(img.Job.Rays)rayPresents++;
+            if(img.Job.Moon)orbitPresents++;
             lastPaperPaint=img;maskCoverage=img.Coverage;eyeCarryUntil=0;
         }
     }
-    PaperResult lastPaperPaint;
+    volatile PaperResult lastPaperPaint;
 
 
     readonly OverlayPane dustPane=new OverlayPane();

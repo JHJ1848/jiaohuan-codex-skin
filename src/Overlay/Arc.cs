@@ -141,6 +141,7 @@ partial class Arc : Form
         public Rectangle BodyBox,Window,ThreadBox;
         public double At,ReadyAt;public long Revision,EffortStamp;
         public int Effort;
+        public bool Persistent;
     }
     static volatile Pin position;
     static int followPending;
@@ -221,7 +222,7 @@ partial class Arc : Form
                     bool sameColumn=same && old.Window==win && old.BodyBox.Left==box.Left &&
                         old.BodyBox.Width==box.Width && old.ThreadBox.Contains(box);
                     var first=new Pin{Host=h,Body=body,BodyBox=box,
-                        ThreadBox=sameColumn?old.ThreadBox:ReadBox(threadPane),Window=win,Effort=same?old.Effort:0,EffortStamp=same?old.EffortStamp:0,At=now,
+                        ThreadBox=sameColumn?old.ThreadBox:ReadBox(threadPane),Window=win,Persistent=same&&old.Persistent,Effort=same?old.Effort:0,EffortStamp=same?old.EffortStamp:0,At=now,
                         Revision=Interlocked.Increment(ref changeCount)};
                     if(!first.ThreadBox.Contains(box)){scanWake.Set();continue;}
                     if(body!=cachedComposer||h!=activeTargetHwnd)continue;
@@ -239,12 +240,16 @@ partial class Arc : Form
                 if(!same||moved)continue;
                 Rectangle pane=same?old.ThreadBox:Rectangle.Empty;
                 int effort=same?old.Effort:0;long effortStamp=same?old.EffortStamp:0;
+                bool persistent=same&&old.Persistent;
                 var button=effortButton;
                 if(button!=null&&(now>=effortAt||button!=prevButton)) {
                     effortAt=now+(hot?46:140);prevButton=button;
                     try {
-                        int lvl=PowerLevel(button.Current.Name);
-                        if(lvl!=effort){effort=lvl;effortStamp=Clock.ElapsedMilliseconds;scanWake.Set();}
+                        string label=button.Current.Name;
+                        bool mode=PersistentModel(label);
+                        int lvl=PowerLevel(label);
+                        if(!String.IsNullOrWhiteSpace(label)&&(lvl!=effort||mode!=persistent)){
+                            persistent=mode;effort=lvl;effortStamp=Clock.ElapsedMilliseconds;scanWake.Set();}
                     }catch{effort=0;effortStamp=0;}
                 }
                 if (now>=threadAt) {
@@ -252,8 +257,8 @@ partial class Arc : Form
                     pane=ReadBox(threadPane);
                     if(!pane.Contains(box)){scanWake.Set();continue;}
                 }
-                if (body==cachedComposer && h==activeTargetHwnd && (old.ThreadBox!=pane||effort!=old.Effort)) {
-                    position=new Pin{Host=h,Body=body,BodyBox=box,ThreadBox=pane,Window=win,Effort=effort,EffortStamp=effortStamp,At=old.At,ReadyAt=old.ReadyAt,Revision=old.Revision};
+                if (body==cachedComposer && h==activeTargetHwnd && (old.ThreadBox!=pane||effort!=old.Effort||persistent!=old.Persistent)) {
+                    position=new Pin{Host=h,Body=body,BodyBox=box,ThreadBox=pane,Window=win,Persistent=persistent,Effort=effort,EffortStamp=effortStamp,At=old.At,ReadyAt=old.ReadyAt,Revision=old.Revision};
                     uiWake.Set();
                 }
                 Interlocked.Exchange(ref positionCostUs,(long)((Clock.Elapsed.TotalMilliseconds-now)*1000));
@@ -270,7 +275,10 @@ partial class Arc : Form
         var s=input.Duplicate();
         var old=input.EditorRect;
         s.EditorRect=r;
-        if(pin.Effort!=0 && pin.EffortStamp>=s.LevelStamp)s.Effort=pin.Effort;
+        if(pin.EffortStamp>0&&pin.EffortStamp>=s.LevelStamp){
+            s.Persistent=pin.Persistent;
+            if(pin.Effort!=0||pin.Persistent)s.Effort=pin.Effort;
+        }
         if(pin.Window!=input.WinRect) {
             s.WinRect=pin.Window;s.ClientRect=GetClientScreenRect(pin.Host,pin.Window);
         }
@@ -312,6 +320,7 @@ partial class Arc : Form
     }
     void QuickPin() {
         Interlocked.Exchange(ref followPending,0);
+        if(waitingForChat){uiWake.Set();return;}
         if(motion!=null){MoveLayers(activeTargetHwnd,GetWindowScreenRect(activeTargetHwnd));return;}
         if(activeTargetHwnd!=IntPtr.Zero&&live!=null&&position!=null&&position.Window!=live.WinRect&&
            MoveLayers(activeTargetHwnd,GetWindowScreenRect(activeTargetHwnd)))return;
@@ -319,7 +328,7 @@ partial class Arc : Form
         if(pin==null||pin.Host!=activeTargetHwnd||!HostVisible(pin.Host))return;
         if(pin.BodyBox.IsEmpty||pin.Body!=cachedComposer) {
             // The renderer owns the bounded remount grace period.
-            if(quickMenu!=null)quickMenu.Hide();
+            if(quickMenu!=null)quickMenu.FadeAway();
             uiWake.Set();return;
         }
         Rectangle actual=GetWindowScreenRect(Handle);
@@ -351,8 +360,9 @@ partial class Arc : Form
         if(Fx.Fire.On)InkBand(g,w-Math.Min(680,w*.63f)-20,w-20,0,1,t==fireStamp?firePhase:t,fireLevel);
         g.Flush();
         var pt=new Point(r.Left-L,r.Top-T);var size=new Size(quickSurf.Width,quickSurf.Height);var zero=Point.Empty;
-        int blend=BLEND_PREMUL_255;
+        int blend=composerFade.Apply(BLEND_PREMUL_255);
         if (UpdateLayeredWindow(Handle,IntPtr.Zero,ref pt,ref size,quickSurf.Hdc,ref zero,0,ref blend,ULW_ALPHA)) {
+            lastComposer=quickSurf;
             if(!Visible){Show();stackDirty=true;}
             var pin=position;if(pin!=null&&pin.BodyBox==r)RecordPin(pin);
             MarkSubmission(targetInForeground);

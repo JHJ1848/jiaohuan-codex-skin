@@ -72,7 +72,21 @@ partial class Arc
             try{rows=LoadPhrases(PhrasePath);}catch{broken=true;}
         }
         protected override bool ShowWithoutActivation{get{return true;}}
-        protected override CreateParams CreateParams{get{var p=base.CreateParams;p.ExStyle|=WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW;return p;}}
+        bool passthrough;
+        protected override CreateParams CreateParams{get{
+            var p=base.CreateParams;
+            p.ExStyle|=WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW;
+            if(passthrough)p.ExStyle|=WS_EX_LAYERED|WS_EX_TRANSPARENT;
+            return p;
+        }}
+        public void FadeAway(){
+            if(!Visible)return;
+            // An expanded list must stop accepting sends as soon as chat is gone.
+            if(open||editing){Hide();CloseList();return;}
+            double alpha=Math.Min(254,owner.composerFade.Alpha)/255.0;
+            if(Opacity!=alpha)Opacity=alpha;
+            if(!passthrough){passthrough=true;UpdateStyles();}
+        }
         protected override void WndProc(ref Message m){
             if(m.Msg==0x21){m.Result=(IntPtr)3;return;}
             base.WndProc(ref m);
@@ -116,6 +130,10 @@ partial class Arc
             host=h;lastEditor=r;scale=dpi;currentTitle=sc.Title;
             if(!LayoutMenu(sc,changed)){if(Visible)Hide();return;}
             foreach(var cut in cutouts)if(Bounds.IntersectsWith(cut)){if(Visible)Hide();return;}
+            // This is a normal WinForms window, unlike the per-pixel layered panes.
+            double opacity=owner.composerFade.Alpha/255.0;
+            if(passthrough){passthrough=false;UpdateStyles();}
+            if(Opacity!=opacity)Opacity=opacity;
             if(!Visible){Show();stackDirty=true;}
             if(note.Length>0 && Clock.ElapsedMilliseconds>=noticeUntil && !broken){note="";Invalidate();}
         }

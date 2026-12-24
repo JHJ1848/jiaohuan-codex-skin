@@ -196,6 +196,10 @@ partial class Arc
         }else {motion=null;dragFinishAt=0;}
     }
     bool MoveLayers(IntPtr host,Rectangle rect){
+        if(leavingChat){
+            if(host!=lastGoodHost||live==null||rect!=live.WinRect)HideAllOverlays();
+            return false;
+        }
         if(host==IntPtr.Zero||host!=activeTargetHwnd||rect.Width<200||rect.Height<200||!HostVisible(host)){
             ReleaseMotion(false);return false;
         }
@@ -246,8 +250,8 @@ partial class Arc
             RenderComposerInto(composerSurface,live,t);
             var pt=new Point(live.EditorRect.X-L+m.Current.X-m.Origin.X,live.EditorRect.Y-T+m.Current.Y-m.Origin.Y);
             var sz=new Size(composerSurface.Width,composerSurface.Height);
-            var zero=Point.Empty;int blend=BLEND_PREMUL_255;
-            UpdateLayeredWindow(Handle,IntPtr.Zero,ref pt,ref sz,composerSurface.Hdc,ref zero,0,ref blend,ULW_ALPHA);
+            var zero=Point.Empty;int blend=composerFade.Apply(BLEND_PREMUL_255);
+            if(UpdateLayeredWindow(Handle,IntPtr.Zero,ref pt,ref sz,composerSurface.Hdc,ref zero,0,ref blend,ULW_ALPHA))lastComposer=composerSurface;
         }
         return true;
     }
@@ -329,6 +333,7 @@ partial class Arc
 
     void HideAllOverlays()
     {
+        waitingForChat=true;leavingChat=false;lastComposer=null;
         nativeDrag=false;ReleaseMotion(false);eyeCarryUntil=0;
         if(quickMenu!=null&&!quickMenu.IsDisposed)quickMenu.Hide();
         paperGoal=null;paperReady=null;

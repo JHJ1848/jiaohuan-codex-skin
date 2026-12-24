@@ -24,7 +24,8 @@ partial class Arc
         public Graphics Graphics;
         public int Width;
         public int Height;
-        byte[] zeroBuffer;
+        [DllImport("msvcrt.dll",CallingConvention=CallingConvention.Cdecl)]
+        static extern IntPtr memset(IntPtr dest,int value,UIntPtr length);
 
         public void Ensure(int w, int h)
         {
@@ -56,14 +57,14 @@ partial class Arc
             Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             Width = w;
             Height = h;
-            zeroBuffer = new byte[w * h * 4];
+
         }
 
         public void Clear()
         {
-            if (Bits != IntPtr.Zero && zeroBuffer != null)
+            if (Bits != IntPtr.Zero)
             {
-                Marshal.Copy(zeroBuffer, 0, Bits, zeroBuffer.Length);
+                memset(Bits,0,(UIntPtr)checked((uint)(Width*Height*4)));
             }
         }
 
@@ -99,7 +100,7 @@ partial class Arc
             Bits = IntPtr.Zero;
             Width = 0;
             Height = 0;
-            zeroBuffer = null;
+
         }
 
         public void Dispose()

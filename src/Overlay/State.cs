@@ -31,7 +31,7 @@ partial class Arc
 
     const int L = 20, T = 96;
     const int MoveSettleMs = 140;
-    const double SideTrackIntervalMs = 1000.0/260.0;
+    const double SideTrackIntervalMs = 1000.0/120.0;
     const int SideScrollHoldMs = 420;
     const int SideInertiaQuietMs = 260;
 

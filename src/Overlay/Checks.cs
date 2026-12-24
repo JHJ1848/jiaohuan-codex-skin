@@ -25,6 +25,67 @@ partial class Arc
     {
         var failures = new List<string>();
         PhraseMenu.CheckLayout(failures);
+        var budget=new FrameBudget();
+        for(int i=0;i<10;i++)budget.Next(32);
+        if(budget.Hz!=120)failures.Add("Transient stall caused quality loss");
+        for(int i=0;i<34;i++)budget.Next(12);
+        if(budget.Hz!=60)failures.Add("Expected 60 Hz under sustained pressure");
+        for(int i=0;i<60;i++)budget.Next(24);
+        if(budget.Hz!=30)failures.Add("Expected 30 Hz under sustained overload");
+        for(int i=0;i<260;i++)budget.Next(3);
+        if(budget.Hz!=120)failures.Add("Pacing did not recover");
+        var testCuts=new List<Rectangle>();
+        var hostBounds=new Rectangle(0,0,1200,920);
+        var tooltip=new Rectangle(343,800,76,44);
+        AddCut(testCuts,Rectangle.Empty,hostBounds);
+        AddCut(testCuts,tooltip,hostBounds);
+        AddCut(testCuts,tooltip,hostBounds);
+        if(testCuts.Count!=1||testCuts[0]!=tooltip)failures.Add("Tooltip mask must match the exact measured popup");
+        if(FireHeight(IdleFire(1))>=FireHeight(IdleFire(5))||FireRate(true,1,.2f)>=FireRate(true,5,.2f))
+            failures.Add("Effort must affect both flame size and speed");
+        ScrollPosition original,expanded;
+        if(!ScrollPosition.FromPercent(1234,123400.0/4300,100.0*1800/3066,out original)||
+           !ScrollPosition.FromPercent(1234,123400.0/6042,100.0*1800/4808,out expanded)||
+           original.Offset!=1800||expanded.Offset!=original.Offset||
+           ScrollPosition.FromPercent(1234,0,50,out expanded)||
+           ScrollPosition.FromPercent(1234,20,-1,out expanded))
+            failures.Add("Rail offset must remain stable when more history loads");
+        // A recycled thread is not a valid translation for all of its neighbours.
+        var aBox=new Rectangle(12,301,485,42);var bBox=new Rectangle(12,522,485,42);
+        var aAfter=aBox;var bAfter=bBox;aAfter.Offset(0,-141);bAfter.Offset(0,-140);
+        if(!ConsistentShift(aBox,aAfter,bBox,bAfter)||ConsistentShift(aBox,aAfter,bBox,bBox))
+            failures.Add("Concurrent scroll vs. recycled row");
+        var railFixture=new SidebarTrackEngine();
+        railFixture.ViewportClip=new Rectangle(0,185,524,1050);
+        railFixture.Toggles=new[]{new Rectangle(12,293,80,50)};
+        railFixture.ThreadRows.Add(new TrackedSidebarItem{LiveBox=aBox,Current=true,Working=true});
+        railFixture.ThreadRows.Add(new TrackedSidebarItem{LiveBox=bBox,Working=true});
+        var railFrame=railFixture.BuildSnapshot(1,0);
+        if(railFrame.Rows.Count!=1||railFrame.Rows[0].Box!=bBox)
+            failures.Add("A thread plate crossed a section header");
+        // Both editors have the same inner classes. Only the outer frame identifies the primary conversation.
+        if(ShellKind("thread-scroll-container")!=0 || ShellKind("relative @container/app-shell-main-content frame")!=1 ||
+           ShellKind("has-[[data-thread-floating-chat-actions]]:thread-tab-controls")!=-1 ||
+           ShellKind("ltr:ps-[var(--floating-chat-dock-left,0px)]")!=-1) failures.Add("Split host classification");
+        var split=BuildMockScene(1);
+        split.ClientRect=new Rectangle(0,0,2560,1528);
+        split.EditorRect=new Rectangle(647,1358,1105,147);
+        split.MenuBarLineY=47;
+        var primary=new Rectangle(542,123,1315,1406);
+        ApplyMainPanel(split,primary);
+        if(split.TopChromeBounds.Right>1857||split.TopChromeBounds.Left!=542||split.HeaderLineY!=122||
+           !primary.Contains(IrisBox(split)))failures.Add("Main panel bounds");
+        var cfg=new FxConfig();
+        for(int i=0;i<5;i++){
+            cfg.Ring.Style=i;
+            var serializer=new System.Runtime.Serialization.Json.DataContractJsonSerializer(typeof(FxConfig));
+            using(var buffer=new MemoryStream()){
+                serializer.WriteObject(buffer,cfg);buffer.Position=0;
+                var copy=(FxConfig)serializer.ReadObject(buffer);
+                copy.Validate();
+                if(copy.Ring.Style!=i||copy.Side.Count!=8)failures.Add("Settings round trip");
+            }
+        }
         if (DustProgress(59.9)!=0 || DustProgress(60)!=0 || DustProgress(330)!=.5f || DustProgress(600)!=1 || DustProgress(660)!=1)
             failures.Add("Idle dust progression failed");
         if (PowerLevel("High effort Max")!=5 || PowerLevel("extra high")!=4 || PowerLevel("高")!=3 || PowerLevel("auto")!=0)
@@ -373,10 +434,13 @@ partial class Arc
             if (metalStaticRebuilds != 1) failures.Add("Composer static cache rebuild count unexpected: " + metalStaticRebuilds);
 
             var sw = Stopwatch.StartNew();
-            const int frames = 120;
+            const int frames = 240;
+            var timings=new double[frames];
+            int overBudget=0;
             for (int i = 0; i < frames; i++)
             {
-                double t = 1.0 + i / 60.0;
+                long begin=Stopwatch.GetTimestamp();
+                double t = 1.0 + i / 120.0;
                 if (i % 10 == 0) Interlocked.Exchange(ref lastKeyMs, (long)(t * 1000));
                 topCache.EnsureStatic(topSurf, sc);
                 TopChromeCache.DrawDynamic(topSurf.Graphics, sc, t, 1.05, 777, false);
@@ -386,14 +450,17 @@ partial class Arc
                 sideSurf.Graphics.ResetTransform();
                 sideSurf.Graphics.TranslateTransform(-sc.SidebarClip.X, -sc.SidebarClip.Y);
                 DrawLiveRows(sideSurf.Graphics, sc.Rows, sc.SidebarClip, sc.Busy, t, sc.DpiScale);
+                timings[i]=(Stopwatch.GetTimestamp()-begin)*1000.0/Stopwatch.Frequency;
+                if(timings[i]>1000.0/120)overBudget++;
             }
             sw.Stop();
             double avgMs = sw.Elapsed.TotalMilliseconds / frames;
-            double estFps = 1000.0 / Math.Max(0.01, avgMs);
+            Array.Sort(timings);
             if (topCache.RebuildCount != 1) failures.Add("TopChrome static layer rebuilt during animation!");
             if (metalStaticRebuilds != 1) failures.Add("Composer static layer rebuilt during animation!");
-            Console.WriteLine(string.Format("Benchmark ({0} frames, Composer+TopChrome+Sidebar): avg={1:F2} ms/frame (~{2:F0} FPS potential), topStaticRebuilds={3}, compStaticRebuilds={4}",
-                frames, avgMs, estFps, topCache.RebuildCount, metalStaticRebuilds));
+            Console.WriteLine("Offscreen draw, n={0} avg={1:F3}ms p95={2:F3}ms p99={3:F3}ms over8.33={4} staticRebuilds={5}/{6}",
+                frames,avgMs,timings[(int)Math.Ceiling(frames*.95)-1],timings[(int)Math.Ceiling(frames*.99)-1],
+                overBudget,topCache.RebuildCount,metalStaticRebuilds);
             if (avgMs > 16.0) failures.Add("Render latency exceeded 16ms frame budget: " + avgMs.ToString("F2") + "ms");
         }
 

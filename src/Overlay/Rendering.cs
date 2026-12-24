@@ -17,17 +17,27 @@ partial class Arc
     void RenderLoop()
     {
         double nextMs = 0;
+        var budget=new FrameBudget();
+        Action render=TickFrame;
         using(var frameTimer=new TickWait())
         while (running && !IsDisposed)
         {
+            double started=Clock.Elapsed.TotalMilliseconds;
             try
             {
-                Invoke(new Action(TickFrame));
+                Invoke(render);
             }
             catch (ObjectDisposedException) { return; }
             catch (InvalidOperationException) { return; }
 
-            double interval = targetFrameIntervalMs==8 ? 1000.0/130.0 : targetFrameIntervalMs;
+            // Include the cost of UI dispatch. Keep some headroom for input, and never queue a backlog.
+            double interval=targetFrameIntervalMs;
+            if(targetFrameIntervalMs==8){
+                interval=budget.Next(Clock.Elapsed.TotalMilliseconds-started);
+                animationHz=budget.Hz;
+            }else if(interval==33 || interval==17){
+                interval=1000.0/(interval==33?30:60);
+            }
             if (interval >= 100)
             {
                 nextMs = 0;
@@ -36,11 +46,12 @@ partial class Arc
             }
 
             double now = Clock.Elapsed.TotalMilliseconds;
-            nextMs = nextMs <= 0 ? now + interval : Math.Max(now, nextMs + interval);
+            nextMs = nextMs <= 0 ? started + interval : Math.Max(now, nextMs + interval);
             if (nextMs>now)frameTimer.Until(nextMs-now);
         }
     }
 
+    bool fpsWasForeground;
     void TickFrame()
     {
         Scene sc;
@@ -55,24 +66,57 @@ partial class Arc
             age = Clock.ElapsedMilliseconds - sharedStampMs;
         }
 
+        if(hostCovered&&!targetInForeground&&drawer==null&&HostVisible(h)){
+            // Keep the last submitted surfaces in place underneath the covering
+            // window. Do not hide/show or touch the user interface while parked.
+            if(timerHighRes){timeEndPeriod(1);timerHighRes=false;}
+            frameCount=0;previousSubmission=0;targetFrameIntervalMs=250;return;
+        }
         if(motion==null && nativeDrag && h!=IntPtr.Zero && h==activeTargetHwnd)
             MoveLayers(h,GetWindowScreenRect(h));
-        if(motion!=null&&DrawMotion(h,sc,side))return;
+        if(motion!=null&&DrawMotion(h,sc,side)){previousSubmission=0;return;}
         if(sc!=null && !sc.EditorRect.IsEmpty && h!=IntPtr.Zero)sc=Pinned(sc,h);
-        if(sc==null || sc.EditorRect.IsEmpty || h!=activeTargetHwnd || !HostVisible(h) || age>6000)
+        // A newly validated pin can precede the slower transcript scan. Reuse only geometry,
+        // never the old send target, work state or title while the scan is missing.
+        var freshPin=position;
+        bool bridging=sc!=null && sc.EditorRect.IsEmpty && h==lastGoodHost && live!=null &&
+            freshPin!=null && freshPin.Host==h && freshPin.Body!=null && freshPin.Body==cachedComposer &&
+            !freshPin.BodyBox.IsEmpty && freshPin.ThreadBox.Contains(freshPin.BodyBox) &&
+            Clock.Elapsed.TotalMilliseconds-freshPin.At<150 && live.WinRect==freshPin.Window;
+        if(bridging){
+            sc=AlignScene(live,freshPin);sc.Title="";sc.Busy=false;sc.Idle=false;
+            sc.ModelRect=sc.StopRect=Rectangle.Empty;
+        }
+        bool detached=h!=activeTargetHwnd || !HostVisible(h) || age>6000;
+        if(detached||!targetInForeground||motion!=null||nativeDrag)previousSubmission=0;
+        if(fpsWasForeground!=targetInForeground){
+            fpsWasForeground=targetInForeground;
+            frameCount=0;
+        }
+        if(!detached && (sc==null || sc.EditorRect.IsEmpty) && live!=null && !live.EditorRect.IsEmpty &&
+           live.WinRect==GetWindowScreenRect(h) && h==lastGoodHost){
+            long now=Clock.ElapsedMilliseconds;
+            if(missingSince<0)missingSince=now;
+            if(quickMenu!=null)quickMenu.Hide();
+            if(now-missingSince<90){
+                targetFrameIntervalMs=8;scanWake.Set();ApplyMasks();return;
+            }
+        }
+        if(sc==null || sc.EditorRect.IsEmpty || detached)
         {
             HideAllOverlays();
             if (timerHighRes) { timeEndPeriod(1); timerHighRes=false; }
             frameCount=0;
-            targetFrameIntervalMs = 250;
+            targetFrameIntervalMs = detached ? 250 : 33;
             return;
         }
 
         double t = Clock.Elapsed.TotalSeconds;
+        missingSince=-1;lastGoodHost=h;
         if (live==null || live.Title!=sc.Title) Interlocked.Exchange(ref lastUseMs,Clock.ElapsedMilliseconds);
         live = sc;
         AdvanceFire(sc,t);
-        if(quickMenu!=null)quickMenu.Sync(sc,h);
+        if(quickMenu!=null){if(bridging)quickMenu.Hide();else quickMenu.Sync(sc,h);}
         UpdateTrayState(sc);
         UpdateEye(sc,t);
         UpdateDust(sc,t);
@@ -101,7 +145,7 @@ partial class Arc
         bool typingActive = (t - Interlocked.Read(ref lastKeyMs) / 1000.0) < 0.88;
         bool chromeArcActive = (t - chromeArcStartSec) >= 0 && (t - chromeArcStartSec) < 0.58;
         bool sideScrollActive = IsSidebarScrollTrackingActive();
-        bool highFpsNeeded = sc.Busy || RimSpeed>.16 || typingActive || chromeArcActive || sideScrollActive;
+        bool highFpsNeeded = sc.Busy || (Fx.Ring.On && RimSpeed>.16) || typingActive || chromeArcActive || sideScrollActive || drawer!=null;
 
         // 2) Sidebar overlay (continuous real-coordinate tracking during scroll & inertia; strictly clipped & folder-isolated)
         bool sideAllowed = side != null
@@ -109,7 +153,7 @@ partial class Arc
             && side.LayoutEpoch == sc.LayoutEpoch
             && side.WinRect == sc.WinRect;
 
-        if (!sideAllowed || side.SidebarClip.IsEmpty)
+        if (!Fx.Account.On || !sideAllowed || side.SidebarClip.IsEmpty)
         {
             sideFirePane.HideSafe();
         }
@@ -125,18 +169,17 @@ partial class Arc
             lastSideFire=t;
         }
         PaintRows(sc,side,t,sideScrollActive);
-        if(sideScrollActive && shown!=null && shown.EditorRect==sc.EditorRect && t-lastFullChrome<.023){
-            targetFrameIntervalMs=8;ArrangePanes(h);ApplyMasks();return;
-        }
-        lastFullChrome=t;
+        // Scrolling only schedules row updates. Do not interrupt the other animation clocks.
         PaintChromeAndInput(sc,side,t,chromeArcActive,highFpsNeeded);
         ArrangePanes(h);ApplyMasks();
     }
     bool lastPaintedBusy;
+    long missingSince=-1;
+    IntPtr lastGoodHost;
     void PaintRows(Scene sc,SidebarSnapshot side,double t,bool sideScrollActive)
     {
         bool sideAllowed=side!=null&&side.Valid&&side.LayoutEpoch==sc.LayoutEpoch&&side.WinRect==sc.WinRect;
-        if (!sideAllowed)
+        if (!Fx.Side.On || !sideAllowed)
         {
             sidePane.HideSafe();
         }
@@ -158,7 +201,7 @@ partial class Arc
             bool sideDataChanged = (side.Version != lastSideVersion);
             bool animated=false;
             foreach(var row in side.Rows)if(!row.Folder && (row.Current?sc.Busy:row.Working)){animated=true;break;}
-            bool sideIntervalDue=animated && t-lastSideDrawSec>=(targetInForeground?.022:.064);
+            bool sideIntervalDue=animated && t-lastSideDrawSec>=((targetInForeground||drawer!=null)?.022:.064);
 
             if (sideDataChanged || hoverChanged || sideIntervalDue || sc.Busy!=lastPaintedBusy)
             {
@@ -212,9 +255,9 @@ partial class Arc
     void PaintChromeAndInput(Scene sc, SidebarSnapshot side, double t,bool chromeArcActive,bool highFpsNeeded)
     {
         // 3) Top Windows menu-bar hairline + session header dark-steel copper arc theme
-        if (topChromeEnabled && !sc.TopChromeBounds.IsEmpty)
+        if (topChromeEnabled && Fx.Top.On && !sc.TopChromeBounds.IsEmpty && sc.ChatPanelRect.Width>0)
         {
-            double topMinDt = chromeArcActive ? .020 : sc.Busy?.042:.105;
+            double topMinDt = sc.Busy?.016:.032;
             if (!topPane.Visible || shown==null || sc.TopChromeBounds!=shown.TopChromeBounds || (t-lastTopDrawSec)>=topMinDt)
             {
                 topPane.Present(sc.TopChromeBounds, delegate(Graphics g, LayeredSurface surf)
@@ -232,7 +275,9 @@ partial class Arc
 
         // 4) Composer dark steel frame + typing arc & sparks (zero-alloc DIBSection)
         Rectangle r = sc.EditorRect;
-        if(Clock.ElapsedMilliseconds<Interlocked.Read(ref burstGeometryUntil)) {
+        var plate=wantedPlate;
+        if(plate!=null&&plate!=readyPlate&&plate.W==r.Width&&plate.H==r.Height&&
+           (metalW!=r.Width+2*L||metalH!=r.Height+T+20)&&Clock.ElapsedMilliseconds<Interlocked.Read(ref burstGeometryUntil)) {
             PresentFast(sc,t);targetFrameIntervalMs=8;return;
         }
         RenderComposerInto(composerSurface, sc, t);
@@ -250,21 +295,24 @@ partial class Arc
         {
             if (!Visible) { Show(); stackDirty=true; }
             if(latest!=null && latest.BodyBox==r)RecordPin(latest);
+            MarkSubmission(highFpsNeeded&&targetInForeground);
             if (frameCount++ == 0) fpsStartMs = Clock.ElapsedMilliseconds;
             if (frameCount == 120)
             {
                 long dt = Math.Max(1, Clock.ElapsedMilliseconds - fpsStartMs);
                 try
                 {
-                    File.WriteAllText(LogPath,
+                    WriteStatus(
                         "Composer " + r
-                        + " FPS " + (119000.0 / dt).ToString("F1")
+                        + " main="+sc.ChatPanelRect+" top="+sc.TopChromeBounds+" FPS " + (119000.0 / dt).ToString("F1")
+                        + " activeHz="+animationHz+" managedKB="+(GC.GetTotalMemory(false)/1024)+" gen0="+GC.CollectionCount(0)+" gen2="+GC.CollectionCount(2)
+                        + presentations.Report("frame",true)+intervals.Report()+pins.Report("pin",false)+pinReads.Report("read",false)+pinApplies.Report("apply",false)+sidePresents.Report("side",false)
                         + " dragSteps="+dragSteps+" geometryUs=" + Interlocked.Read(ref positionUs) + " uiReadUs=" +Interlocked.Read(ref positionCostUs)
                         + " changes="+Interlocked.Read(ref changeCount)+" quickUs="+Interlocked.Read(ref appliedUs)
                         + " reflows="+settledCount+" maxApplyUs="+peakApply+" masks=" + cutouts.Length + " foreground="+targetInForeground
                         + " rps="+RimSpeed.ToString("F2")+" fireSpeed="+fireSpeed.ToString("F2")+" flameHeight="+FireHeight(fireLevel).ToString("F0")
                         + " subscribed=" + (watchedEdit != null)
-                        + " fire=" + (InkAtlas!=null) + " periodUs=" + Interlocked.Read(ref lastTrackMicros) + " probeUs=" + Interlocked.Read(ref sampleMicros) + " thumb="+barLive+" thumbY="+lastBarY+" barSamples="+Interlocked.Read(ref barGood)+" barShifts="+Interlocked.Read(ref barChanged)+" barMiss="+Interlocked.Read(ref barLost)+" barUs="+Interlocked.Read(ref barSampleUs)+" hasRange="+(basis!=null)+" sidePresentUs="+Interlocked.Read(ref sidePaintDelayUs)+" sideFrames=" + Interlocked.Read(ref sideTrackVersion) + " scrollSub=" + (cachedSidebarScroll != null)
+                        + " fire=" + (InkAtlas!=null) + " periodUs=" + Interlocked.Read(ref lastTrackMicros) + " probeUs=" + Interlocked.Read(ref sampleMicros) + " railNative="+barLive+" rangeChanges="+Interlocked.Read(ref rangeChanges)+" bgMoves="+Interlocked.Read(ref backgroundMoves)+" barSamples="+Interlocked.Read(ref barGood)+" barShifts="+Interlocked.Read(ref barChanged)+" barMiss="+Interlocked.Read(ref barLost)+" barUs="+Interlocked.Read(ref barSampleUs)+" hasRange="+(basis!=null)+" sidePresentUs="+Interlocked.Read(ref sidePaintDelayUs)+" sideFrames=" + Interlocked.Read(ref sideTrackVersion) + " scrollSub=" + (cachedSidebarScroll != null)
                         + " scrollAnc=" + (cachedSidebarContainer != null)
                         + " folders="+(side==null?0:side.Toggles.Length)+" folds="+foldCount+" folding="+(foldCut!=int.MaxValue)+" activeRows=" + (side != null ? side.Rows.Count : 0)
                         + " iris="+(irisEnabled&&irisFrames!=null ? eye.frame.ToString():"off")+" alpha="+Pigment+" coverage="+maskCoverage+" paperStatus="+paperFault+" margin="+marginConfirmed+" base="+(paperBase<0?"unknown":paperBase.ToString("X6"))+" eyeBounds="+lastEyeBox
@@ -273,7 +321,7 @@ partial class Arc
                         + " backgroundWork=" + (side == null ? 0 : side.Rows.FindAll(delegate(Row row){return !row.Current && row.Working;}).Count)
                         + " activeMark="+(side!=null && side.Rows.Exists(delegate(Row row){return row.Current;}))
                         + " header=" + sc.HeaderRect
-                        + " busy=" + sc.Busy+" idle="+sc.Idle+" scrollingChat="+(Clock.ElapsedMilliseconds<Interlocked.Read(ref paperScrollUntil))
+                        + " halo="+(paperGoal!=null&&paperGoal.Rays)+" busy=" + sc.Busy+" idle="+sc.Idle+" scrollingChat="+(Clock.ElapsedMilliseconds<Interlocked.Read(ref paperScrollUntil))
                         + " dust=" + dustTick + " effort=" + sc.Effort + " heat=" + WorkingHeat(sc,t).ToString("F2") + " plate=" + (composerGlassEnabled ? composerPlatePercent + "%" : "off")
                         + " oxide=" + (composerOxideEnabled && ComposerOxideTexture.EnsureLoaded()));
                 }
@@ -288,19 +336,19 @@ partial class Arc
         }
 
         // Adaptive pacing for activity and idle periods
-        if(!targetInForeground) {
+        if(!targetInForeground && drawer==null) {
             if(timerHighRes){timeEndPeriod(1);timerHighRes=false;}
-            targetFrameIntervalMs=sc.Busy?25:60;
+            targetFrameIntervalMs=sc.Busy?17:33;
         }
         else if (highFpsNeeded)
         {
             if (!timerHighRes) { timeBeginPeriod(1); timerHighRes = true; }
-            targetFrameIntervalMs = 8; // 130 Hz animation budget; adapt to actual render cost.
+            targetFrameIntervalMs = 8; // Adaptive foreground mode.
         }
         else
         {
             if (timerHighRes) { timeEndPeriod(1); timerHighRes = false; }
-            targetFrameIntervalMs = 30; // idle fire
+            targetFrameIntervalMs = 33; // idle fire
         }
 
         shown = live;

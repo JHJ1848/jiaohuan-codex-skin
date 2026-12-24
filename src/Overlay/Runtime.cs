@@ -39,7 +39,7 @@ partial class Arc
     Scene shown;
     long lastSideVersion = -1;
     double lastSideDrawSec = -1;
-    double lastTopDrawSec = -1, lastFullChrome=-1;
+    double lastTopDrawSec = -1;
     Point lastHoverPtr = Point.Empty;
     Rectangle lastHoverBox = Rectangle.Empty;
 

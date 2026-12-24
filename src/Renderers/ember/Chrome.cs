@@ -119,132 +119,30 @@ partial class Arc
             RebuildCount++;
         }
 
-        public static void DrawDynamic(Graphics g, Scene sc, double t, double arcStartSec, int arcSeed, bool arcWasFinish)
+        static double lastT=-1,phaseTop=.13,phaseBottom=.67;
+        static float busyMix;
+        public static void DrawDynamic(Graphics g,Scene sc,double t,double arcStartSec,int arcSeed,bool arcWasFinish)
         {
-            Rectangle tb = sc.TopChromeBounds;
-            if (tb.IsEmpty) return;
-            float scale = sc.DpiScale;
-            int relMenuY = sc.MenuBarLineY - tb.Top;
-            int relHeadY = sc.HeaderLineY > 0 ? sc.HeaderLineY - tb.Top : -1;
-            int relHeadL = sc.HeaderLineLeft - tb.Left;
-            int relHeadR = sc.HeaderLineRight - tb.Left;
-
-            if (relHeadY > 0 && relHeadY < tb.Height - 1)
-                EmberHeader(g, sc, t, relHeadL, relHeadR, relHeadY);
-            // 1) Silver-violet reflection while busy (restrained, smooth, zero flicker)
-            if (sc.Busy)
-            {
-                if (relMenuY >= 1 && relMenuY < tb.Height - 1)
-                {
-                    float x0 = 28f * scale;
-                    float span = Math.Max(40f, tb.Width - 56f * scale);
-                    float mx = x0 + span * (0.5f + 0.45f * S(t * 1.15));
-                    float pulse = 0.78f + 0.22f * S(t * 2.3);
-                    Bloom(g, mx, relMenuY + 0.5f * scale, 165f * scale, 4.3f * scale, 0x300710, (int)(110 * pulse));
-                    Bloom(g, mx, relMenuY, 99f * scale, 2.5f * scale, 0x7a1621, (int)(178 * pulse));
-                    Bloom(g, mx, relMenuY, 22f * scale, 1.0f * scale, 0xa43842, (int)(205 * pulse));
-                }
-
-                if (relHeadY >= 1 && relHeadY < tb.Height - 1 && relHeadR - relHeadL > 80)
-                {
-                    float hx0 = relHeadL + 28f * scale;
-                    float hspan = Math.Max(40f, (relHeadR - relHeadL) - 56f * scale);
-                    float hx = hx0 + hspan * (0.5f + 0.46f * S(t * 1.65 + 1.2));
-                    float pulse = 0.80f + 0.20f * S(t * 3.1);
-                    Bloom(g, hx, relHeadY + 0.5f * scale, 176f * scale, 6.5f * scale, 0x451018, (int)(128 * pulse));
-                    Bloom(g, hx, relHeadY, 107f * scale, 3.3f * scale, 0x931723, (int)(192 * pulse));
-                    Bloom(g, hx, relHeadY, 46f * scale, 1.9f * scale, 0xe2454b, (int)(218 * pulse));
-                }
-            }
-            else
-            {
-                // Subtle silver idle sheen along session edge (very restrained)
-                if (relHeadY >= 1 && relHeadY < tb.Height - 1 && relHeadR - relHeadL > 80)
-                {
-                    float hx = relHeadL + (relHeadR - relHeadL) * (0.5f + 0.36f * S(t * 0.55));
-                    Bloom(g, hx, relHeadY, 72f * scale, 1.4f * scale, 0x641622, 54);
-                }
-            }
-
-            // 2) Short, restrained forked arc + embers on state transition (cooldown-gated, <= 0.55s, strictly below edge)
-            double elapsed = t - arcStartSec;
-            if (arcStartSec > 0 && elapsed >= 0 && elapsed < 0.55)
-            {
-                float fade = (float)Math.Exp(-elapsed * 5.2);
-                int targetY = (relHeadY >= 1 && relHeadY < tb.Height - 4 && relHeadR - relHeadL > 80) ? relHeadY : relMenuY;
-                float left = (targetY == relHeadY) ? relHeadL + 24f * scale : 32f * scale;
-                float right = (targetY == relHeadY) ? relHeadR - 24f * scale : tb.Width - 32f * scale;
-
-                if (right - left > 70f && targetY >= 1 && targetY < tb.Height - 2)
-                {
-                    var r = new Random(arcSeed);
-                    float cx = left + (right - left) * (0.28f + 0.44f * U(r));
-                    float halfSpan = Math.Min(68f * scale, Math.Min(cx - left, right - cx));
-                    int outerRgb = arcWasFinish ? 0x893649 : 0x950720;
-                    int midRgb = arcWasFinish ? 0xc36571 : 0xdf263e;
-                    int coreRgb = 0xffd3d1;
-
-                    Bloom(g, cx, targetY + 1f * scale, halfSpan * 1.25f, 4.5f * scale, outerRgb, (int)(110 * fade));
-                    Bloom(g, cx, targetY, halfSpan * 0.72f, 2.0f * scale, midRgb, (int)(175 * fade));
-
-                    // Brief forked arc during first 0.18s (hangs slightly BELOW the edge so it never covers text/menu)
-                    if (elapsed < 0.18)
-                    {
-                        float arcFade = (float)(1.0 - elapsed / 0.18);
-                        float maxDrop = Math.Min(tb.Height - targetY - 2f, 11.5f * scale);
-                        var pts = new List<PointF> { new PointF(cx - halfSpan, targetY) };
-                        var midPt = new PointF(cx, targetY + Math.Min(maxDrop, (5.5f + 4.5f * U(r)) * scale));
-                        SplitDown(r, pts, pts[0], midPt, 7.5f * scale, 4, targetY, targetY + maxDrop);
-                        SplitDown(r, pts, pts[pts.Count - 1], new PointF(cx + halfSpan, targetY), 7.5f * scale, 4, targetY, targetY + maxDrop);
-
-                        using (var path = new GraphicsPath())
-                        {
-                            path.AddLines(pts.ToArray());
-                            // 3 delicate short forks
-                            for (int f = 0; f < 3; f++)
-                            {
-                                var anchor = pts[r.Next(3, Math.Max(4, pts.Count - 3))];
-                                var fork = new List<PointF> { anchor };
-                                var tip = new PointF(anchor.X + (U(r) - 0.5f) * 28f * scale, Math.Min(targetY + maxDrop, anchor.Y + (3f + 5f * U(r)) * scale));
-                                SplitDown(r, fork, anchor, tip, 4.5f * scale, 3, targetY, targetY + maxDrop);
-                                using (var wire = new GraphicsPath())
-                                {
-                                    wire.AddLines(fork.ToArray());
-                                    Stroke(g, wire, midRgb, (int)(92 * arcFade), 1.8f * scale);
-                                    Stroke(g, wire, coreRgb, (int)(168 * arcFade), 0.75f * scale);
-                                }
-                            }
-                            Stroke(g, path, outerRgb, (int)(44 * arcFade), 6.5f * scale);
-                            Stroke(g, path, midRgb, (int)(155 * arcFade), 2.3f * scale);
-                            Stroke(g, path, coreRgb, (int)(225 * arcFade), 1.0f * scale);
-                        }
-                    }
-
-                    // 12 fine molten copper sparks drifting slightly downward below the edge
-                    var sr = new Random(arcSeed ^ 0x5A3);
-                    for (int j = 0; j < 12; j++)
-                    {
-                        float vx = (U(sr) - 0.5f) * 145f * scale;
-                        float vy = (14f + U(sr) * 32f) * scale;
-                        float life = 0.22f + U(sr) * 0.30f;
-                        float q = (float)(elapsed / life);
-                        if (q >= 1f) continue;
-
-                        float sx = cx + (j % 2 == 0 ? halfSpan * 0.7f : -halfSpan * 0.7f) + vx * (float)elapsed * (1f - 0.45f * (float)elapsed);
-                        float sy = targetY + 1f + vy * (float)elapsed + 45f * scale * (float)(elapsed * elapsed);
-                        if (sy < targetY || sy >= tb.Height - 1 || sx < 2 || sx >= tb.Width - 2) continue;
-                        int a = (int)(210 * (1f - q));
-                        using (var pen = new Pen(C(a, q < 0.25f ? coreRgb : midRgb), j % 4 == 0 ? 1.3f * scale : 0.85f * scale))
-                        {
-                            g.DrawLine(pen, sx, sy, sx - vx * 0.015f, Math.Max(targetY, sy - vy * 0.015f));
-                        }
-                    }
-
-                    // Subtle mirror glint on top menu hairline if arc occurred on session header
-                    if (targetY == relHeadY && relMenuY >= 1 && relMenuY < tb.Height - 1)
-                    {
-                        Bloom(g, cx, relMenuY, halfSpan * 0.9f, 1.8f * scale, midRgb, (int)(95 * fade));
-                    }
+            var part=Fx.Top;
+            if(!part.On)return;
+            double dt=lastT<0?0:Math.Max(0,Math.Min(.12,t-lastT));lastT=t;
+            busyMix+=((sc.Busy?1:0)-busyMix)*(float)(1-Math.Exp(-dt*2.4));
+            phaseTop=(phaseTop+dt*(.095+.16*busyMix)*part.Speed)%1;
+            phaseBottom=(phaseBottom+dt*(.12+.19*busyMix)*part.Speed)%1;
+            var tb=sc.TopChromeBounds;
+            float scale=sc.DpiScale*part.Size;
+            for(int k=0;k<2;k++){
+                float y=(k==0?sc.MenuBarLineY:sc.HeaderLineY)-tb.Top;
+                if(y<=0||y>=tb.Height)continue;
+                float width=Math.Min(tb.Width*.26f,178*scale);
+                float u=(float)(k==0?phaseTop:1-phaseBottom);
+                float power=(.74f+.26f*busyMix)*part.Bright;
+                for(int wrap=-1;wrap<=1;wrap++){
+                    float x=(u+wrap)*tb.Width;
+                    if(x< -width||x>tb.Width+width)continue;
+                    if(part.Glow>0)Bloom(g,x,y,width,5*scale,FxRgb(0x740917,part),(int)(115*power*part.Glow));
+                    Bloom(g,x,y,width*.66f,2.3f*scale,FxRgb(0x941624,part),(int)(175*power));
+                    Bloom(g,x,y,width*.26f,Math.Max(1,scale),FxRgb(0xb63338,part),(int)(204*power));
                 }
             }
         }
@@ -262,6 +160,48 @@ partial class Arc
     static bool metalCachedOxide;
     static bool metalCachedOxideLoaded;
     static int metalStaticRebuilds;
+    static float metalGlow=-1;
+    // Renderer keeps the last complete plate while a single worker prepares the newest preview.
+    sealed class PlateRequest {
+        public int W,H,Percent;
+        public bool Glass,Oxide;
+        public float Glow;
+        public byte[] Pixels;
+        public bool Matches(int w,int h,bool glass,int percent,bool oxide,float glow){
+            return W==w && H==h && Glass==glass && Percent==percent && Oxide==oxide && Glow==glow;
+        }
+    }
+    static readonly object plateLock=new object();
+    static volatile PlateRequest wantedPlate,readyPlate;
+    static bool plateRunning;
+    static void RequestPlate(int w,int h){
+        if(w<20||h<10||w>6000||h>1600)return;
+        lock(plateLock){
+            if(wantedPlate!=null&&wantedPlate.Matches(w,h,composerGlassEnabled,composerPlatePercent,composerOxideEnabled,Fx.Glass.Glow))return;
+            wantedPlate=new PlateRequest{W=w,H=h,Glass=composerGlassEnabled,Percent=composerPlatePercent,Oxide=composerOxideEnabled,Glow=Fx.Glass.Glow};
+            readyPlate=null;
+            if(plateRunning)return;
+            plateRunning=true;
+        }
+        ThreadPool.QueueUserWorkItem(delegate{
+            while(true){
+                var job=wantedPlate;
+                try{
+                    if(job!=null){
+                        using(var layer=new LayeredSurface()){
+                            PaintPlate(layer,job.W,job.H,job.Glass,job.Percent,job.Oxide,job.Glow);
+                            job.Pixels=layer.CaptureBytes();
+                        }
+                    }
+                }catch(Exception ex){Debug.WriteLine(ex.Message);}
+                lock(plateLock){
+                    if(wantedPlate!=job)continue;
+                    readyPlate=job;plateRunning=false;
+                }
+                uiWake.Set();return;
+            }
+        });
+    }
 
     static float SmoothStep(float e0, float e1, float x)
     {
@@ -283,7 +223,7 @@ partial class Arc
         return -sdf;
     }
 
-    static Bitmap BuildComposerPlateBitmap(int w, int h, bool glassOn, int platePercent, bool oxideOn)
+    static Bitmap BuildComposerPlateBitmap(int w, int h, bool glassOn, int platePercent, bool oxideOn,float glow=1)
     {
         var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
         int clampedPct = Math.Max(0, Math.Min(100, platePercent));
@@ -295,6 +235,7 @@ partial class Arc
             ? (0.62f + 0.38f * Math.Min(1.35f, glassScale))
             : 0.85f;
 
+        rustStrength*=glow;
         byte[] oxBytes = null;
         int oxStride = 0;
         if (drawOxide)
@@ -535,7 +476,22 @@ partial class Arc
         int bw = w + 2 * L;
         int bh = h + T + 20;
         bool oxideLoaded = oxideOn && ComposerOxideTexture.EnsureLoaded();
-        if (metalBytes != null && metalW == bw && metalH == bh && surf.Width==bw && surf.Height==bh
+        float glow=Fx.Glass.Glow;
+        var next=wantedPlate;
+        if(next!=null){
+            bool match=next.Matches(w,h,glassOn,platePercent,oxideOn,glow);
+            if(match && next!=readyPlate && metalBytes!=null && metalW==bw&&metalH==bh && surf.Width==bw&&surf.Height==bh){
+                surf.CopyFrom(metalBytes);return;
+            }
+            if(match && next==readyPlate && next.Pixels!=null){
+                metalBytes=next.Pixels;metalW=bw;metalH=bh;metalGlow=glow;
+                metalCachedGlass=glassOn;metalCachedPlatePercent=platePercent;
+                metalCachedOxide=oxideOn;metalCachedOxideLoaded=oxideLoaded;
+                metalStaticRebuilds++;surf.Ensure(bw,bh);
+            }
+            lock(plateLock){wantedPlate=null;readyPlate=null;}
+        }
+        if (metalBytes != null && metalGlow==glow && metalW == bw && metalH == bh && surf.Width==bw && surf.Height==bh
             && metalCachedGlass == glassOn
             && metalCachedPlatePercent == platePercent
             && metalCachedOxide == oxideOn
@@ -545,7 +501,14 @@ partial class Arc
             return;
         }
 
-        surf.Ensure(bw, bh);
+        PaintPlate(surf,w,h,glassOn,platePercent,oxideOn,glow);
+        metalGlow=glow;
+        metalBytes=surf.CaptureBytes();metalW=bw;metalH=bh;
+        metalCachedGlass=glassOn;metalCachedPlatePercent=platePercent;
+        metalCachedOxide=oxideOn;metalCachedOxideLoaded=oxideLoaded;metalStaticRebuilds++;
+    }
+    static void PaintPlate(LayeredSurface surf,int w,int h,bool glassOn,int platePercent,bool oxideOn,float glow){
+        surf.Ensure(w+2*L,h+T+20);
         surf.Clear();
         Graphics g = surf.Graphics;
         g.ResetClip();
@@ -554,7 +517,7 @@ partial class Arc
         g.TranslateTransform(L, T);
 
         // Interior smoked-glass + aspect-cropped edge copper-oxide plate strictly clipped inside EditorRect
-        using (var plate = BuildComposerPlateBitmap(w, h, glassOn, platePercent, oxideOn))
+        using (var plate = BuildComposerPlateBitmap(w, h, glassOn, platePercent, oxideOn,glow))
         {
             g.DrawImageUnscaled(plate, 0, 0);
         }
@@ -589,14 +552,6 @@ partial class Arc
             }
         }
         g.Flush();
-        metalBytes = surf.CaptureBytes();
-        metalW = bw;
-        metalH = bh;
-        metalCachedGlass = glassOn;
-        metalCachedPlatePercent = platePercent;
-        metalCachedOxide = oxideOn;
-        metalCachedOxideLoaded = oxideLoaded;
-        metalStaticRebuilds++;
     }
 
     static float ArcPos(int index, int w)

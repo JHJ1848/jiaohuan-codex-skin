@@ -103,7 +103,10 @@ partial class Arc
             open=false;hover=pressed=-1;note="";Place();Invalidate();
         }
         public void Sync(Scene sc,IntPtr h){
-            if(editing||h==IntPtr.Zero||h!=GetForegroundWindow()||sc.EditorRect.IsEmpty||isMoveSizing){
+            var settings=owner.drawer;
+            var front=GetForegroundWindow();
+            bool inSettings=settings!=null&&settings.IsHandleCreated&&front==settings.Handle;
+            if(editing||h==IntPtr.Zero||(h!=front&&!inSettings)||sc.EditorRect.IsEmpty||isMoveSizing){
                 if(Visible)Hide();if(!editing)CloseList();return;
             }
             var r=sc.EditorRect;
@@ -124,7 +127,7 @@ partial class Arc
             int right=Math.Min(panelBox.Right-D(12),r.Right-D(4));
             int y=r.Top-D(48);
             int width=right-Math.Max(panelBox.Left+D(8),r.Left);
-            int tw=D(82),th=D(30);
+            int tw=D(114),th=D(32);
             // During a split transition the panel can temporarily span the whole client.
             bool beside=Math.Min(r.Left-panelBox.Left,panelBox.Right-r.Right)>=tw+D(21);
             var nextTab=beside?new Rectangle(r.Right+D(9),r.Top+D(8),tw,th)
@@ -169,7 +172,8 @@ partial class Arc
         }
         int Hit(Point p){
             if(!ClientRectangle.Contains(p))return -1;
-            if(!open)return 0;
+            if(!open)return p.X>=Width-D(33)?4:0;
+            if(p.Y<D(43)&&p.X>=Width-D(124)&&p.X<Width-D(85))return 4;
             if(p.Y<D(43))return p.X>=Width-D(40)?0:p.X>=Width-D(85)?1:-1;
             int at=(p.Y-D(43))/D(37);
             if(at<Count)return 10+2*(start+at)+(p.X>=Width-D(43)?1:0);
@@ -186,9 +190,15 @@ partial class Arc
         protected override void OnMouseDown(MouseEventArgs e){pressed=Hit(e.Location);base.OnMouseDown(e);}
         protected override void OnMouseUp(MouseEventArgs e){
             int k=Hit(e.Location);bool match=k==pressed;pressed=-1;
-            if(!match||k<0||editing||sending||GetForegroundWindow()!=host)return;
+            if(!match||k<0||editing||sending)return;
+            if(GetForegroundWindow()!=host){
+                var settings=owner.drawer;
+                if(k==4&&e.Button==MouseButtons.Left&&settings!=null&&settings.IsHandleCreated&&GetForegroundWindow()==settings.Handle)settings.Close();
+                return;
+            }
             if(e.Button==MouseButtons.Right && k>=10)k|=1;
             else if(e.Button!=MouseButtons.Left)return;
+            if(k==4){if(!sending)owner.ShowSettings(true);return;}
             if(k==0){if(open)CloseList();else{Reload();open=true;hover=-1;Place();Invalidate();}return;}
             if(broken)return;
             if(k==2||k==3){int n=start+(k==2?-capacity:capacity);if(n>=0&&n<rows.Length){start=n;hover=-1;Place();Invalidate();}return;}
@@ -219,8 +229,19 @@ partial class Arc
             g.DrawImageUnscaled(plate,0,0);
             using(var border=new Pen(hover==0?Color.FromArgb(158,91,77):Color.FromArgb(86,61,56),1.2f))
             using(var path=Rim(.8f,.8f,Width-1.7f,Height-1.7f,D(10)))g.DrawPath(border,path);
-            if(!open){Write(g,"‹",new Rectangle(0,0,D(23),Height),accent,true);Write(g,"常用语",new Rectangle(D(21),0,Width-D(24),Height),ink,true);return;}
-            Write(g,"常用语",new Rectangle(D(12),0,Width-D(99),D(43)),ink);
+            float cx=Width-D(open?104:16.5f),cy=open?D(21):Height*.5f;
+            using(var pen=new Pen(hover==4?accent:dim,Math.Max(1,scale*1.4f))){
+                var hold=g.Save();g.TranslateTransform(cx,cy);
+                float radius=scale*6;
+                g.DrawEllipse(pen,-radius,-radius,2*radius,2*radius);
+                g.DrawEllipse(pen,-scale*2,-scale*2,4*scale,4*scale);
+                pen.Width=scale*2.4f;
+                for(int j=0;j<8;j++){g.DrawLine(pen,0,-radius,0,-scale*8);g.RotateTransform(45);}
+                g.Restore(hold);
+                if(!open){pen.Width=1;pen.Color=Color.FromArgb(76,63,60);g.DrawLine(pen,Width-D(33),D(7),Width-D(33),Height-D(7));}
+            }
+            if(!open){Write(g,"‹",new Rectangle(0,0,D(21),Height),accent,true);Write(g,"常用语",new Rectangle(D(19),0,Width-D(54),Height),ink,true);return;}
+            Write(g,"常用语",new Rectangle(D(12),0,Width-D(134),D(43)),ink);
             Write(g,"＋",new Rectangle(Width-D(83),0,D(43),D(43)),hover==1?ink:accent,true);
             Write(g,"›",new Rectangle(Width-D(40),0,D(40),D(43)),hover==0?ink:dim,true);
             if(Count==0)Write(g,broken?"读取失败":"＋  添加第一条常用语",new Rectangle(0,D(43),Width,D(37)),accent,true);
@@ -343,6 +364,8 @@ partial class Arc
     }
     string SendPhrase(IntPtr h,AutomationElement ed,AutomationElement body,string title,string phrase){
         if(ed==null||body==null||!ValidPhrase(phrase)||!SameComposer(h,ed,body,title,false))return "会话已切换，未发送";
+        AutomationElement primary;
+        if(!MainComposer(body,out primary)||!ReadBox(primary).Contains(ReadBox(body)))return "主对话位置已变化，未发送";
         uint pid;GetWindowThreadProcessId(h,out pid);
         using(var p=Process.GetProcessById((int)pid)){
             if(p.MainModule.FileName.IndexOf("OpenAI.Codex_",StringComparison.OrdinalIgnoreCase)<0 || ed.Current.ProcessId!=(int)pid)

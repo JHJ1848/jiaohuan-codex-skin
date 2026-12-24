@@ -16,36 +16,49 @@ partial class Arc
     // Only the transcript column receives this layer. Its source alpha is independent of
     // Codex itself and the other effect panes.
     readonly OverlayPane irisPane=new OverlayPane();
-    static volatile int[][] irisFrames;
-    static int irisLoading;
-    static void LoadIris(){
-        if(Interlocked.CompareExchange(ref irisLoading,1,0)!=0)return;
-        int[][] frames=null;
-        try{
-            using(var r=new BinaryReader(File.OpenRead(Path.Combine(BaseDir,"reference.bin")))){
-                if(r.ReadInt32()!=0x31535945)throw new InvalidDataException();
-                int n=r.ReadInt32(),count=r.ReadInt32();
-                if(n!=512||count!=57)throw new InvalidDataException();
-                frames=new int[count][];
-                for(int i=0;i<count;i++){
-                    int len=r.ReadInt32();if(len<=0||len>4000000)throw new InvalidDataException();
-                    using(var bytes=new MemoryStream(r.ReadBytes(len)))
-                    using(var img=new Bitmap(bytes)){
-                        if(img.Width!=n||img.Height!=n)throw new InvalidDataException();
-                        var bits=img.LockBits(new Rectangle(0,0,n,n),ImageLockMode.ReadOnly,PixelFormat.Format32bppPArgb);
-                        try {
-                            if(bits.Stride!=n*4)throw new InvalidDataException();
-                            var buf=new int[n*n];Marshal.Copy(bits.Scan0,buf,0,n*n);frames[i]=buf;
-                        }finally{img.UnlockBits(bits);}
+    // Only PaperWorker reads the stream or touches decoded pixels. A stable frame costs no I/O.
+    sealed class MotifStream:IDisposable {
+        readonly FileStream file;
+        readonly long[] offsets=new long[57];
+        readonly int[] sizes=new int[57],pixels=new int[512*512];
+        readonly byte[] encoded;
+        int index=-1;
+        public MotifStream(){
+            file=File.OpenRead(Path.Combine(BaseDir,"reference.bin"));
+            try{
+                using(var r=new BinaryReader(file,Encoding.UTF8,true)){
+                    if(r.ReadInt32()!=0x31535945||r.ReadInt32()!=512||r.ReadInt32()!=57)throw new InvalidDataException();
+                    int cap=0;
+                    for(int i=0;i<sizes.Length;i++){
+                        int n=r.ReadInt32();
+                        if(n<=0||n>4000000||n>file.Length-file.Position)throw new InvalidDataException();
+                        offsets[i]=file.Position;sizes[i]=n;cap=Math.Max(cap,n);file.Position+=n;
                     }
+                    encoded=new byte[cap];
                 }
-            }
-            irisFrames=frames;
-            uiWake.Set();
-        }catch{
-
-            Interlocked.Exchange(ref irisLoading,-1);
+            }catch{file.Dispose();throw;}
         }
+        public int[] Frame(int i){
+            if(index==i)return pixels;
+            int n=sizes[i];file.Position=offsets[i];
+            ReadExact(file,encoded,n);
+            using(var bytes=new MemoryStream(encoded,0,n,false))
+            using(var img=new Bitmap(bytes)){
+                if(img.Width!=512||img.Height!=512)throw new InvalidDataException();
+                var bits=img.LockBits(new Rectangle(0,0,512,512),ImageLockMode.ReadOnly,PixelFormat.Format32bppPArgb);
+                try{
+                    if(bits.Stride!=2048)throw new InvalidDataException();
+                    Marshal.Copy(bits.Scan0,pixels,0,pixels.Length);
+                }finally{img.UnlockBits(bits);}
+            }
+            index=i;return pixels;
+        }
+        public void Dispose(){file.Dispose();}
+    }
+    static volatile MotifStream irisFrames;
+    static void LoadIris(){
+        try{irisFrames=new MotifStream();uiWake.Set();}
+        catch(Exception ex){Debug.WriteLine(ex.Message);}
     }
     sealed class EyeMotion {
         public double stage,angle,since,previous=-1;
@@ -63,7 +76,7 @@ partial class Arc
                 if(idleSince<0)idleSince=t;
                 if(t-idleSince>=(confirmedIdle?.14:.72)){busy=false;since=t;idleSince=-1;}
             }
-            stage=busy?Math.Min(1,stage+dt/1.24):Math.Max(0,stage-dt/.57);
+            stage=busy?Math.Min(1,stage+dt*Fx.Eye.Speed/1.24):Math.Max(0,stage-dt*Fx.Eye.Speed/.57);
             if(busy&&stage>=1)angle=0;
             else if(!busy&&stage<=0)angle=0;
             frame=(int)Math.Round(56*stage);
@@ -84,7 +97,7 @@ partial class Arc
         int left=Math.Max(sc.ClientRect.Left,Math.Max(transcript.Left,r.Left));
         int right=Math.Min(sc.ClientRect.Right,Math.Min(transcript.Right,r.Right));
         if(bottom-top<138||right-left<200)return Rectangle.Empty;
-        int size=(int)Math.Min(520,Math.Min((right-left)*.46,(bottom-top)*.60));
+        int size=(int)Math.Min(580,Fx.Eye.Size*Math.Min(520,Math.Min((right-left)*.46,(bottom-top)*.60)));
         size=Math.Max(100,size&~1);
         var output=new Rectangle((left+right-size)/2,(top+bottom-size)/2,size,size);
         return sc.ClientRect.Contains(output)?output:Rectangle.Empty;
@@ -92,7 +105,7 @@ partial class Arc
 
     // A faint pigment on the uniform chat background. A different base colour
     // (type, syntax highlighting, thumbnails, panels) gets zero source alpha.
-    const int Pigment=26;
+    static int Pigment {get{return (int)Math.Round(26*Fx.Eye.Bright);}}
     [DllImport("user32.dll")]static extern IntPtr GetDC(IntPtr h);
     [DllImport("user32.dll")]static extern int ReleaseDC(IntPtr h,IntPtr dc);
     [DllImport("gdi32.dll")]static extern bool BitBlt(IntPtr dest,int x,int y,int w,int h,IntPtr source,int sx,int sy,uint op);
@@ -224,7 +237,27 @@ partial class Arc
             hist.Clear();
             return most>=Math.Max(8,asked/6)?which:-1;
         }
-        public void Paint(int[] source,int[] dest,int span,int[] motif,double degrees,int bg){
+        // A shared radial map is evaluated only for a fully open, working eye.
+        static byte[] rays;
+        static byte[] RayMap(){
+            if(rays!=null)return rays;
+            var map=new byte[512*512];
+            for(int y=0;y<512;y++)for(int x=0;x<512;x++){
+                double dx=x-255.5,dy=y-255.5,r=Math.Sqrt(dx*dx+dy*dy)/256;
+                double a=Math.Atan2(dy,dx);
+                double spokes=.58+.23*Math.Sin(17*a+r*2)+.13*Math.Sin(43*a-r*3)+.06*Math.Sin(81*a);
+                map[y*512+x]=(byte)(Math.Min(1,Math.Max(0,1-Math.Abs(r-.63)*2.8))*spokes*255);
+            }
+            return rays=map;
+        }
+        public void Paint(int[] source,int[] dest,int span,int[] motif,double degrees,int bg,PaperJob job){
+            bool glow=job.Rays;
+            var halo=job.Config.Halo;
+            var eye=job.Config.Eye;
+            var map=glow?RayMap():null;
+            int light=glow?(int)((.72+.28*Math.Sin(job.Phase))*halo.Bright*86):0;
+            int tint=FxRgb(0xff0710,halo);
+            int gain=glow?(int)(65536/halo.Size):0;
             allowed=0;dominant=bg;
             if(bg<0){Array.Clear(dest,0,dest.Length);Reset();return;}
             if(oldPigment==null||oldPigment.Length!=dest.Length)oldPigment=new int[dest.Length];
@@ -242,6 +275,20 @@ partial class Arc
                     if((uint)u<(512u<<16) && (uint)v<(512u<<16) &&
                        (c==bg || (prev!=0 && Same(c,PigmentOver(bg,prev))))){
                         pixel=motif[(v>>16)*512+(u>>16)];
+                        if(pixel!=0 && eye.Palette!=0)pixel=(pixel&unchecked((int)0xff000000))|FxRgb(pixel,eye);
+                        if(glow){
+                            int mx=256+((((u>>16)-256)*gain)>>16),my=256+((((v>>16)-256)*gain)>>16);
+                            if((uint)mx<512&&(uint)my<512){
+                                int add=map[my*512+mx]*light>>8;
+                                if(add>0){
+                                    int a=Math.Max(add,(int)((uint)pixel>>24));
+                                    int red=Math.Min(a,((pixel>>16)&255)+((tint>>16)*add>>8));
+                                    int green=Math.Min(a,((pixel>>8)&255)+(((tint>>8)&255)*add>>8));
+                                    int blue=Math.Min(a,(pixel&255)+((tint&255)*add>>8));
+                                    pixel=(a<<24)|(red<<16)|(green<<8)|blue;
+                                }
+                            }
+                        }
                         if(pixel!=0)allowed++;
                     }
                     oldPigment[index]=pixel;dest[index]=pixel;
@@ -250,7 +297,7 @@ partial class Arc
         }
     }
     sealed class PaperJob {
-        public IntPtr Host;public Rectangle Area,Margin;public int Index;public double Angle;
+        public IntPtr Host;public Rectangle Area,Margin;public int Index;public double Angle,Phase; public bool Rays;public FxConfig Config;
     }
     sealed class PaperResult {
         public PaperJob Job;public int[] Pixels;public int Coverage;
@@ -293,7 +340,9 @@ partial class Arc
                 bool ok=false;
                 try {
                     if(!ClearOfOtherWindows(job.Host,job.Area)){
-                        paperFault=1;paperReady=null;mask.Reset();continue;
+                        // Keep a previously verified background under a covering window.
+                        // Never sample the other app or reuse a different layout.
+                        paperFault=1;mask.Reset();continue;
                     }
                     if(last!=job.Area){mask.Reset();last=job.Area;}
                     int edge=canvas.Read(job);
@@ -306,7 +355,7 @@ partial class Arc
                         ok=BitBlt(swatch.Hdc,0,0,width,width,dc,job.Area.X,job.Area.Y,0x00cc0020);
                         GdiFlush();
                     }finally{ReleaseDC(IntPtr.Zero,dc);}
-                    if(!ok||!ClearOfOtherWindows(job.Host,job.Area)){paperFault=2;paperReady=null;continue;}
+                    if(!ok||!ClearOfOtherWindows(job.Host,job.Area)){paperFault=2;mask.Reset();continue;}
                     Marshal.Copy(swatch.Bits,local,0,count);
                     // If a real margin exists but is obscured, do not guess
                     // from bubble pixels. Only use the centre fallback in a
@@ -317,7 +366,7 @@ partial class Arc
                     int[] outp;
                     lock(paperLock){outp=sparePaper;sparePaper=null;}
                     if(outp==null||outp.Length!=count)outp=new int[count];
-                    mask.Paint(local,outp,width,irisFrames[job.Index],job.Angle,bg);
+                    mask.Paint(local,outp,width,irisFrames.Frame(job.Index),job.Angle,bg,job);
                     paperFault=bg>=0?0:3;
                     lock(paperLock){
                         var old=paperReady;
@@ -331,6 +380,7 @@ partial class Arc
                 }
             }
         }
+        if(irisFrames!=null)irisFrames.Dispose();
     }
     void UpdateEye(Scene sc,double t) {
         if(!irisEnabled||irisFrames==null){paperGoal=null;irisPane.HideSafe();return;}
@@ -339,17 +389,19 @@ partial class Arc
         bool changedHost=eyeHost!=activeTargetHwnd;
         eyeHost=activeTargetHwnd;
         eye.Step(t,sc.Busy,sc.Idle&&!sc.Busy);
+        bool lit=sc.Busy&&eye.frame==56&&Fx.Halo.On&&Fx.Halo.Bright>0;
+        if(paperGoal!=null && paperGoal.Rays!=lit)lastPaperDispatch=-1;
         if(changedHost||box!=lastEyeBox){
             irisPane.HideSafe();lastEyeBox=box;lastPaperDispatch=-1;
         }
         // The layer stays attached. A scroll only raises the mask refresh rate.
         bool scrolling=Clock.ElapsedMilliseconds<Interlocked.Read(ref paperScrollUntil);
-        if(t-lastPaperDispatch>=(scrolling?.032:eye.Moving?.024:eye.busy?.17:.30)){
-            paperGoal=new PaperJob{Host=eyeHost,Area=box,Margin=PaperMargin(sc,box),Index=eye.frame,Angle=eye.Rotation};
+        if(t-lastPaperDispatch>=(scrolling?.032:eye.Moving?.024:lit?.08:eye.busy?.17:.30)){
+            paperGoal=new PaperJob{Host=eyeHost,Area=box,Margin=PaperMargin(sc,box),Index=eye.frame,Angle=eye.Rotation,Config=Fx,Rays=lit,Phase=lit?t*Fx.Halo.Speed*1.55:0};
             lastPaperDispatch=t;paperWake.Set();
         }
         var img=paperReady;
-        if(img==null || img.Job.Area!=box || img.Job.Host!=eyeHost || img.Coverage==0) {
+        if(img==null || (img.Job.Rays&&!lit) || img.Job.Area!=box || img.Job.Host!=eyeHost || img.Coverage==0) {
             if(!changedHost&&irisPane.Visible&&Clock.ElapsedMilliseconds<eyeCarryUntil&&paperFault!=1&&paperFault!=2)return;
             if(irisPane.Visible)irisPane.HideSafe();
             lastPaperPaint=null;
@@ -358,6 +410,7 @@ partial class Arc
         if(lastPaperPaint==img&&irisPane.Visible)return;
         lock(paperLock){
             if(img!=paperReady)return;
+            irisPane.Blend=0x01000000|(Pigment<<16);
             irisPane.Present(box,delegate(Graphics g,LayeredSurface surf){
                 Marshal.Copy(img.Pixels,0,surf.Bits,img.Pixels.Length);
             });
@@ -414,8 +467,8 @@ partial class Arc
         float width=Math.Min(412,band.Width*.82f);
         float power=fireStamp>=0?fireLevel:IdleFire(2);
         float a=Math.Min(.98f,.06f+power*.56f);
-        double phase=fireStamp>=0?firePhase:t;
-        InkBand(g,band.Right-width-13,band.Right-13,band.Bottom,.906f,phase*.88+.52,a);
+        double phase=fireStamp>=0?accountPhase:t;
+        InkBand(g,band.Right-width-13,band.Right-13,band.Bottom,.906f*Fx.Account.Size,phase*.88+.52,a);
         g.ResetClip();
     }
 }

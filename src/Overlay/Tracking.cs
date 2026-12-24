@@ -43,6 +43,11 @@ partial class Arc
                     cachedLayout = new LayoutSnapshot(Rectangle.Empty, GetWindowScreenRect(fg));
                 }
                 targetInForeground = (fg==front);
+                hostCovered=!targetInForeground && FullyCovered(fg);
+                if(hostCovered){
+                    scanWake.WaitOne(250);
+                    continue;
+                }
 
                 if (isMoveSizing)
                 {
@@ -63,14 +68,15 @@ partial class Arc
 
                 // Never block WatchLoop during sidebar scroll (composer & top chrome must never drop offline!)
                 bool scrollActive = IsSidebarScrollTrackingActive();
-                bool fresh=Interlocked.Exchange(ref refreshAfterScroll,0)!=0;
-                bool needSidebarRescan = prevSide==null || prevSide.LayoutEpoch!=startLayout ||
+                bool fresh=!scrollActive && Interlocked.Exchange(ref refreshAfterScroll,0)!=0;
+                bool repair=Interlocked.Read(ref repairRail)!=0;
+                bool needSidebarRescan = repair||prevSide==null || prevSide.LayoutEpoch!=startLayout ||
                     (fresh && !scrollActive) || !scrollActive && (
                     prevSide == null
                     || !prevSide.Valid
                     || prevSide.LayoutEpoch != startLayout
                     || cachedSidebarContainer == null
-                    || prevSide.WinRect!=GetWindowScreenRect(fg) || nowMs - lastSideScanMs > 1050);
+                    || prevSide.WinRect!=GetWindowScreenRect(fg) || nowMs - lastSideScanMs > (targetInForeground?1050:2600));
 
                 Scene snap = Scan(fg, prev, startSide, startLayout, needSidebarRescan);
 
@@ -104,6 +110,7 @@ partial class Arc
                     sharedTarget = fg;
                     sharedStampMs = Clock.ElapsedMilliseconds;
                 }
+                if((repair||fresh)&&snap.SidebarValid)QueueSidePaint();
                 uiWake.Set();
 
                 if (!snap.EditorRect.IsEmpty && snap.EditorRect != lastLoggedEditor)
@@ -113,9 +120,10 @@ partial class Arc
                 }
 
                 // Adaptive idle backoff: swift while busy or waiting for container, energy-saving when idle
-                if (cachedSidebarContainer == null && !snap.SidebarZone.IsEmpty) waitMs = 180;
-                else if(snap.EditorRect.IsEmpty)waitMs=62;
+                if(snap.EditorRect.IsEmpty)waitMs=priorVisible!=null&&targetInForeground?32:120;
+                else if (cachedSidebarContainer == null && !snap.SidebarZone.IsEmpty) waitMs = 180;
                 else if(Clock.ElapsedMilliseconds<Interlocked.Read(ref inputPulseUntil))waitMs=140;
+                else if(!targetInForeground)waitMs=snap.Busy?550:820;
                 else if(snap.Busy) waitMs=268;
                 else waitMs=484;
             }
@@ -128,89 +136,65 @@ partial class Arc
         }
     }
 
-    // ===================== Dedicated Lightweight Sidebar Scroll/Inertia Tracker (260 Hz target while scrolling, parked while idle) =====================
+    // ===================== Dedicated Lightweight Sidebar Scroll/Inertia Tracker (120 Hz target while scrolling, parked while idle) =====================
     int sideTickPending;
     long lastTrackMicros, sampleMicros, samples;
     double lastProbeAt, sampleStart;
-    // The Chromium compositor scrolls before its accessibility bridge publishes
-    // new row rectangles. Use the thumb as an independent displacement signal.
-    // The only sampled pixels are a few columns of the native scroll gutter.
+    // Read the browser's viewport and scroll percentage from one UIA snapshot.
+    // The thumb length changes when more history loads, even within a gesture.
     sealed class RailBasis {
         public IntPtr Host;
+        public AutomationElement Container;
         public Rectangle Area;
-        public double View,Span;
+        public double Span;
         public int Offset;
         public long Epoch;
     }
     static volatile RailBasis basis;
-    static long barGood,barChanged,barLost,barLastAt,barSampleUs;
-    static int lastBarY=-1,barLive;
-    static int ReadThumb(int[] stripe,int width,int height,double view,out int top){
-        int start=0,run=0,longest=0;top=-1;
-        if(view<=0||view>=99.99||height<64)return -1;
-        int votes=Math.Max(1,(width+1)/2);
-        for(int y=0,i=0;y<height;y++){
-            int count=0;
-            for(int x=0;x<width;x++){
-                int c=stripe[i++];
-                int b=c&255,g=(c>>8)&255,r=(c>>16)&255;
-                if(g>=110 && Math.Abs(r-g)<42 && Math.Abs(b-g)<42) count++;
-            }
-            if(count>=votes){
-                if(run==0)start=y;
-                if(++run>longest){longest=run;top=start;}
-            }else run=0;
+    static long barGood,barChanged,barLost,barSampleUs,rangeChanges,backgroundMoves;
+    static int barLive;
+    [ThreadStatic] static CacheRequest railMetrics;
+    struct ScrollPosition {
+        public int Offset;
+        public double Span;
+        public static bool FromPercent(int height,double view,double percent,out ScrollPosition result){
+            result=new ScrollPosition();
+            if(height<1||!(view>0&&view<=100)||!(percent>=0&&percent<=100))return false;
+            double span=height*(100.0/view-1);
+            if(span>Int32.MaxValue/2)return false;
+            result.Span=span;
+            result.Offset=(int)Math.Round(span*percent*.01);
+            return true;
         }
-        double nominal=height*view*.01;
-        if(longest<Math.Max(22,nominal*.86) || longest>Math.Max(38,nominal*1.035))return -1;
-        double range=height*(100.0/view-1.0);
-        double center=top+.5*longest-.5*height;
-        int offset=(int)Math.Round(range*.5+center*height/longest);
-        return Math.Max(0,Math.Min((int)Math.Round(range),offset));
+    }
+    static bool ReadPosition(AutomationElement container,out ScrollPosition position){
+        position=new ScrollPosition();
+        if(container==null)return false;
+        try{
+            if(railMetrics==null){
+                var cache=new CacheRequest{TreeScope=TreeScope.Element};
+                cache.Add(ScrollPattern.VerticalViewSizeProperty);
+                cache.Add(ScrollPattern.VerticalScrollPercentProperty);
+                cache.Add(AutomationElement.BoundingRectangleProperty);
+                railMetrics=cache;
+            }
+            var sample=container.GetUpdatedCache(railMetrics);
+            var view=sample.GetCachedPropertyValue(ScrollPattern.VerticalViewSizeProperty,true);
+            var percent=sample.GetCachedPropertyValue(ScrollPattern.VerticalScrollPercentProperty,true);
+            return view is double && percent is double &&
+                ScrollPosition.FromPercent(Box(sample.Cached.BoundingRectangle).Height,(double)view,(double)percent,out position);
+        }catch(ElementNotAvailableException){return false;}
+        catch(InvalidOperationException){return false;}
+        catch(COMException){return false;}
     }
     static RailBasis PrepareBasis(AutomationElement el,Rectangle clip,long epoch) {
-        if(el==null || clip.IsEmpty)return null;
-        try{
-            var p=el.GetCurrentPattern(ScrollPattern.Pattern) as ScrollPattern;
-            if(p==null)return null;
-            double view=p.Current.VerticalViewSize,percent=p.Current.VerticalScrollPercent;
-            if(!(view>0&&view<99.99&&percent>=0&&percent<=100))return null;
-            double range=clip.Height*(100.0/view-1.0);
-            return new RailBasis{Host=activeTargetHwnd,Area=clip,View=view,Span=range,Epoch=epoch,
-                Offset=(int)Math.Round(range*percent/100.0)};
-        }catch{return null;}
+        ScrollPosition pos;
+        if(clip.IsEmpty||!ReadPosition(el,out pos))return null;
+        return new RailBasis{Host=activeTargetHwnd,Container=el,Area=clip,Span=pos.Span,Epoch=epoch,Offset=pos.Offset};
     }
-    // Lifetime tied to the tracking thread. No labels, titles or captures are retained.
-    sealed class Gutter : IDisposable {
-        readonly LayeredSurface swatch=new LayeredSurface();
-        int[] strip;
-        public void Dispose(){swatch.Dispose();}
-        public int Sample(RailBasis b){
-            if(b==null || b.Host==IntPtr.Zero || b.Host!=activeTargetHwnd || !targetInForeground ||
-               b.Epoch!=Interlocked.Read(ref layoutEpoch) || GetForegroundWindow()!=b.Host)return -1;
-            var r=b.Area;
-            int h=r.Height;
-            if(h<=64||h>8192||r.Width<90)return -1;
-            float dpi=sideEngine.DpiScale;
-            int w=5,x=r.Right-(int)Math.Round(5.4*dpi)-2;
-            Rectangle sliver=new Rectangle(x,r.Top,w,h);
-            if(!ClearOfOtherWindows(b.Host,sliver))return -1;
-            swatch.Ensure(w,h);
-            if(strip==null||strip.Length!=w*h)strip=new int[w*h];
-            try {
-                IntPtr dc=GetDC(IntPtr.Zero);if(dc==IntPtr.Zero)return -1;
-                bool ok;
-                try{ ok=BitBlt(swatch.Hdc,0,0,w,h,dc,x,r.Top,0x00cc0020);GdiFlush(); }
-                finally{ReleaseDC(IntPtr.Zero,dc);}
-                if(!ok||b.Host!=GetForegroundWindow()||activeTargetHwnd!=b.Host)return -1;
-                Marshal.Copy(swatch.Bits,strip,0,strip.Length);
-                int y;int at=ReadThumb(strip,w,h,b.View,out y);
-                if(at>=0)Interlocked.Exchange(ref lastBarY,y);
-                return at;
-            } finally {
-                Array.Clear(strip,0,strip.Length);swatch.Clear();
-            }
-        }
+    static bool TrackableRail(IntPtr host){
+        return host!=IntPtr.Zero&&host==activeTargetHwnd&&!isMoveSizing&&
+            (targetInForeground||!hostCovered)&&HostVisible(host);
     }
     static bool SlideTo(RailBasis b,int position,long epoch,out SidebarSnapshot snap,out bool moved){
         snap=null;moved=false;
@@ -218,7 +202,7 @@ partial class Arc
            b.Area!=sideEngine.ViewportClip)return false;
         Interlocked.Increment(ref barGood);
         long now=Clock.ElapsedMilliseconds;
-        Interlocked.Exchange(ref barLastAt,now);
+
         int dy=b.Offset-position;
         if(dy==0)return true;
         b.Offset=position;sideEngine.ToggleShift+=dy;
@@ -227,6 +211,7 @@ partial class Arc
         foreach(var item in sideEngine.NavItems)item.LiveBox.Offset(0,dy);
         moved=true;
         Interlocked.Increment(ref barChanged);
+        if(!targetInForeground)Interlocked.Increment(ref backgroundMoves);
         snap=sideEngine.BuildSnapshot(Interlocked.Increment(ref sideTrackVersion),now);
         snap.Nav.Clear();
         foreach(var row in snap.Rows)if(!row.Folder)snap.Nav.Add(row.Box);
@@ -241,13 +226,35 @@ partial class Arc
         TrackedSidebarItem best=null; int distance=int.MaxValue;
         int y=viewport.Top+viewport.Height/2;
         foreach(var r in rows){
-            if(!r.Alive || r.Handle==null || r.LiveBox.IsEmpty || r.IsSticky)continue;
+            if(!r.Alive || r.Handle==null || r.LiveBox.IsEmpty || r.IsSticky||
+               r.LiveBox.Top<viewport.Top||r.LiveBox.Bottom>viewport.Bottom)continue;
             int q=Math.Abs(r.LiveBox.Top-y);
             if(q<distance){best=r;distance=q;}
         }
         return best;
     }
     long nextRebind; int fastSerial,restingProbe;
+    static long repairRail;
+    static void RebindRail(){
+        if(Interlocked.Exchange(ref repairRail,1)==0)scanWake.Set();
+    }
+    static bool ConsistentShift(Rectangle first,Rectangle read,Rectangle second,Rectangle check){
+        if(first.IsEmpty||second.IsEmpty||read.IsEmpty||check.IsEmpty)return false;
+        return Math.Abs(first.Height-read.Height)<=3 && Math.Abs(second.Height-check.Height)<=3 &&
+            Math.Abs(first.Width-read.Width)<=5 && Math.Abs(second.Width-check.Width)<=5 &&
+            Math.Abs((read.X-first.X)-(check.X-second.X))<=3 &&
+            Math.Abs((read.Y-first.Y)-(check.Y-second.Y))<=3;
+    }
+    static TrackedSidebarItem Witness(List<TrackedSidebarItem> rows,TrackedSidebarItem anchor,Rectangle area){
+        TrackedSidebarItem best=null;int distance=-1;
+        foreach(var row in rows){
+            if(row==anchor||!row.Alive||row.IsSticky||row.Handle==null||
+                row.LiveBox.Top<area.Top||row.LiveBox.Bottom>area.Bottom)continue;
+            int d=Math.Abs(row.LiveBox.Top-anchor.LiveBox.Top);
+            if(d>distance){best=row;distance=d;}
+        }
+        return best;
+    }
     static void ShiftRows(List<TrackedSidebarItem> rows, int dx,int dy,Rectangle clip){
         foreach(var row in rows){
             if(!row.Alive)continue;
@@ -259,32 +266,45 @@ partial class Arc
             row.LiveBox.Offset(dx,dy);
         }
     }
-    bool DirectStep(long epoch,out SidebarSnapshot result,out bool moved){
+    bool DirectStep(long epoch,bool hasPosition,out SidebarSnapshot result,out bool moved){
         result=null;moved=false;
         var area=sideEngine.ViewportClip;
         if(sideEngine.LayoutEpoch!=epoch||area.IsEmpty)return false;
         var rows=sideEngine.ThreadRows;
-        var anchor=NearestAnchor(rows,area)??NearestAnchor(sideEngine.FolderRows,area);
-        if(anchor==null)return false;
+        var anchor=NearestAnchor(rows,area);
+        if(anchor==null){
+            if(!IsSidebarScrollTrackingActive())return true;
+            return rows.Count==0;
+        }
         var read=ReadBox(anchor.Handle as AutomationElement);
         if(read.IsEmpty||read.Height<12||read.Height>150||read.Width<50){
-            anchor.Alive=false;return false;
+            anchor.Alive=false;RebindRail();return false;
         }
         int dx=read.Left-anchor.LiveBox.Left,dy=read.Top-anchor.LiveBox.Top;
-        if(Math.Abs(read.Width-anchor.LiveBox.Width)>5 || Math.Abs(dx)>8){
-            if(Clock.ElapsedMilliseconds>nextRebind){
-                nextRebind=Clock.ElapsedMilliseconds+50;
-                Interlocked.Exchange(ref refreshAfterScroll,1);scanWake.Set();
-            }
+        if(Math.Abs(read.Width-anchor.LiveBox.Width)>5 || Math.Abs(read.Height-anchor.LiveBox.Height)>3 || Math.Abs(dx)>8){
+            RebindRail();
             return false;
         }
         long now=Clock.ElapsedMilliseconds;
         if(dx!=0||dy!=0){
-            if(basis!=null&&basis.Epoch==epoch)
+            var witness=Witness(rows,anchor,area);
+            if(witness!=null){
+                var check=ReadBox(witness.Handle as AutomationElement);
+                if(!ConsistentShift(anchor.LiveBox,read,witness.LiveBox,check)){
+                    RebindRail();return false;
+                }
+            }else if(Math.Abs(dy)>Math.Max(6,anchor.LiveBox.Height/2)){
+                // A recycled or sticky row may move while the rest of the list stays put.
+                RebindRail();return false;
+            }
+            // An idle layout adjustment does not change a measured scroll offset.
+            // Applying it to both would reverse the correction on the next sample.
+            if(!hasPosition&&basis!=null&&basis.Epoch==epoch)
                 basis.Offset=Math.Max(0,Math.Min((int)Math.Round(basis.Span),basis.Offset-dy));
             sideEngine.ToggleShift+=dy;
             ShiftRows(rows,dx,dy,area);
             ShiftRows(sideEngine.FolderRows,dx,dy,area);
+            foreach(var nav in sideEngine.NavItems)nav.LiveBox.Offset(dx,dy);
             anchor.LiveBox=read;
             moved=true;
             sideEngine.CumulativeScrollAbs+=Math.Abs(dy);
@@ -294,7 +314,7 @@ partial class Arc
             if(other!=anchor&&other.Alive&&area.IntersectsWith(other.LiveBox)){
                 var actual=ReadBox(other.Handle as AutomationElement);
                 if((actual.IsEmpty||Math.Abs(actual.Top-other.LiveBox.Top)>4) && now>nextRebind){
-                    nextRebind=now+125;Interlocked.Exchange(ref refreshAfterScroll,1);scanWake.Set();
+                    nextRebind=now+125;RebindRail();
                 }
             }
         }
@@ -316,19 +336,21 @@ partial class Arc
         if(motion!=null)return;
         Scene cur;SidebarSnapshot snap;IntPtr target;
         lock(gate){cur=sharedScene;snap=sharedSidebar;target=sharedTarget;}
-        if(!running||target==IntPtr.Zero||target!=GetForegroundWindow()||cur==null||snap==null||cur.EditorRect.IsEmpty||snap.Version==lastSideVersion)return;
+        if(!running||!TrackableRail(target)||cur==null||snap==null||cur.EditorRect.IsEmpty||snap.Version==lastSideVersion)return;
         PaintRows(cur,snap,Clock.Elapsed.TotalSeconds,true);
-        Interlocked.Exchange(ref sidePaintDelayUs,Math.Max(0,Clock.ElapsedMilliseconds-snap.StampMs)*1000);
+        long lag=Math.Max(0,Clock.ElapsedMilliseconds-snap.StampMs);
+        sidePresents.Add(lag);
+        Interlocked.Exchange(ref sidePaintDelayUs,lag*1000);
     }
     void SideTrackLoop(){
         bool active=false;
         double deadline=0;long nextRest=0,nextFoldScan=0;
-        using(var gutter=new Gutter())
+        long verifyAt=0;
         using(var timer=new TickWait())
         while(running){
             try{
                 long now=Clock.ElapsedMilliseconds;
-                if(!targetInForeground || isMoveSizing || activeTargetHwnd==IntPtr.Zero || cachedSidebarContainer==null){
+                if(!TrackableRail(activeTargetHwnd)||cachedSidebarContainer==null){
                     active=false;deadline=0;lastProbeAt=0;sideTrackWake.WaitOne(120);continue;
                 }
                 long gateTime=Interlocked.Read(ref foldReadyAt);
@@ -344,32 +366,43 @@ partial class Arc
                     Interlocked.Exchange(ref refreshAfterScroll,1);scanWake.Set();
                 }
                 active=hot;
-                if(!hot && now<nextRest){sideTrackWake.WaitOne((int)Math.Min(50,nextRest-now));continue;}
+                if(!hot && now<nextRest){sideTrackWake.WaitOne((int)Math.Min(110,nextRest-now));continue;}
                 double tick=Clock.Elapsed.TotalMilliseconds;
                 bool moved=false,success=true;SidebarSnapshot snap=null;
-                var basisAtStart=basis;
-                int pixel=-1;
-                if(hot && basisAtStart!=null) {
-                    pixel=gutter.Sample(basisAtStart);
-                    Interlocked.Exchange(ref barSampleUs,(long)((Clock.Elapsed.TotalMilliseconds-tick)*1000));
-                    if(pixel<0)Interlocked.Increment(ref barLost);
-                }
+                var rail=basis;
+                ScrollPosition pos=new ScrollPosition();
+                bool acquired=rail!=null&&rail.Host==activeTargetHwnd&&rail.Container==cachedSidebarContainer&&
+                    ReadPosition(rail.Container,out pos);
+                Interlocked.Exchange(ref barSampleUs,(long)((Clock.Elapsed.TotalMilliseconds-tick)*1000));
+                if(rail!=null&&!acquired)Interlocked.Increment(ref barLost);
                 if(Monitor.TryEnter(sideUiaLock)){
                     try{
                         long epoch=Interlocked.Read(ref layoutEpoch);
-                        bool used=SlideTo(basisAtStart,pixel,epoch,out snap,out moved);
+                        if(rail!=basis||!TrackableRail(activeTargetHwnd)||Interlocked.Read(ref foldReadyAt)>now)continue;
+                        bool used=false;
+                        if(acquired){
+                            if(Math.Abs(pos.Span-rail.Span)>2){
+                                Interlocked.Increment(ref rangeChanges);
+                                RebindRail();
+                            }
+                            rail.Span=pos.Span;
+                            used=SlideTo(rail,pos.Offset,epoch,out snap,out moved);
+                        }
+                        if(!used||(!hot&&!moved&&now>=verifyAt)){
+                            // Cross-check drift on a quiet frame, never double-apply the same delta.
+                            verifyAt=now+150;
+                            success=DirectStep(epoch,used,out snap,out moved);
+                        }
                         Interlocked.Exchange(ref barLive,used?1:0);
-                        if(!used && (!hot || Interlocked.Read(ref barGood)==0 || now-Interlocked.Read(ref barLastAt)>235))
-                            success=DirectStep(epoch,out snap,out moved);
                     }
                     finally{Monitor.Exit(sideUiaLock);}
                     if(snap!=null){PublishSidebarSnapshot(snap);QueueSidePaint();}
-                    if(!success && now>=nextRebind){nextRebind=now+(hot?95:740);Interlocked.Exchange(ref refreshAfterScroll,1);scanWake.Set();}
+                    if(!success && now>=nextRebind){nextRebind=now+(hot?95:740);RebindRail();}
                 }
-                // A resting UIA correction is not a new wheel event. Starting
-                // optical tracking from that correction causes a feedback loop.
-                if(moved && hot){ExtendSidebarScrollWindow(250);active=true;}
-                if(!hot){deadline=0;lastProbeAt=0;nextRest=now+35;continue;}
+                if(moved){
+                    ExtendSidebarScrollWindow(250);active=hot=true;
+                }
+                if(!hot){deadline=0;lastProbeAt=0;nextRest=now+(targetInForeground||cachedLayout.SidebarZone.Contains(Cursor.Position)?32:110);continue;}
                 if(lastProbeAt==0){sampleStart=tick;samples=0;}
                 lastProbeAt=tick;
                 if(++samples>=24){Interlocked.Exchange(ref lastTrackMicros,(long)((tick-sampleStart)*1000/(samples-1)));sampleStart=tick;samples=1;}

@@ -1,0 +1,17 @@
+{
+  "revision": 1,
+  "shell": ["[class*='@container/app-shell-main-content']", "main[data-app-shell-main-surface]", "main[class*='_MainContentSurface_']", "main.main-surface", "[class*='--app-shell-main-toolbar-height:']"],
+  "secondary": ["[class*='floating-chat-dock-']", "[class*='thread-tab-controls']", "[class*='app-shell-panel-background']", "[data-thread-floating-chat-actions]", "[data-panel='auxiliary']"],
+  "editor": [".ProseMirror[contenteditable]", "[data-testid='composer-input']"],
+  "composer": ["[class*='ComposerLayoutBody']", "[data-composer-surface-variant]", ".composer-surface-chrome", "[class*='_ComposerLayoutRoot_']"],
+  "viewport": [".thread-scroll-container", "[data-thread-viewport]", "[data-dot-viewport]"],
+  "header": ["header[data-app-shell-header-edge-scroll]", "header.h-toolbar", "header[class*='_Header_']"],
+  "sidebar": ["aside.app-shell-left-panel", "[data-app-shell-left-panel]"],
+  "row": [".sidebar-item[class*='sidebar-thread-selected']", "[data-sidebar-thread-id]"],
+  "toggle": ["[class*='group/folder-row']", "[class*='group/section-toggle']", "[data-folder-toggle]"],
+  "account": ["[data-testid='account-menu-button']", "[data-account-bar]", "[data-sidebar-footer]"],
+  "running": ["[data-running='true']", "[aria-busy='true']", "[role='status'][aria-label='正在运行']", "[role='status'][aria-label='Running']"],
+  "stop": ["button[data-testid='stop-button']", "button[aria-label='Stop generating']", "button[aria-label='停止生成']", "button[aria-label='停止']"],
+  "effort": ["[data-reasoning-effort]", "[data-testid='reasoning-effort']", "button[aria-haspopup='menu'][data-model]"],
+  "blocked": ["dialog", "[popover]", "[role='menu']", "[role='tooltip']", "[aria-modal='true']", "[data-message-author-role]", "[data-floating-ui-portal]"]
+}

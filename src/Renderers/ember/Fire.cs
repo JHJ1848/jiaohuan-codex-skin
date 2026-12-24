@@ -50,7 +50,60 @@ partial class Arc
     }
 
     static readonly object InkDrawLock = new object();
-    static ushort[][] InkAtlas;
+    static FlameStream InkAtlas;
+    static void ReadExact(Stream file,byte[] bytes,int length){
+        for(int pos=0;pos<length;){
+            int n=file.Read(bytes,pos,length-pos);
+            if(n<=0)throw new EndOfStreamException();
+            pos+=n;
+        }
+    }
+    sealed class FlameStream:IDisposable {
+        public readonly FileStream FileHandle=new FileStream(Path.Combine(BaseDir,"flame.bin"),FileMode.Open,FileAccess.Read,FileShare.Read,4096,FileOptions.RandomAccess);
+        public readonly long[] Offsets=new long[InkAtlasTotalFrames];
+        public readonly int[] Sizes=new int[InkAtlasTotalFrames];
+        [DllImport("cabinet.dll")] static extern bool CreateDecompressor(uint algorithm,IntPtr allocator,out IntPtr handle);
+        [DllImport("cabinet.dll")] static extern bool CloseDecompressor(IntPtr handle);
+        [DllImport("cabinet.dll")] static extern bool Decompress(IntPtr handle,byte[] input,UIntPtr length,[Out] ushort[] output,UIntPtr capacity,out UIntPtr size);
+        IntPtr decoder;
+        byte[] packed;
+        public readonly int[] PackedSizes=new int[InkAtlasTotalFrames];
+        public void Open(int version){
+            if(version==0x464c4d32)return; // Previous installations use raw RLE.
+            if(version!=0x464c4d33||!CreateDecompressor(4,IntPtr.Zero,out decoder))throw new InvalidDataException();
+            packed=new byte[300000];
+        }
+        public void Index(BinaryReader reader,int frame,int length){
+            int stored=packed==null?length:reader.ReadInt32();
+            if(stored<=0||(packed!=null&&stored>packed.Length)||stored>FileHandle.Length-FileHandle.Position)
+                throw new InvalidDataException();
+            Offsets[frame]=FileHandle.Position;
+            Sizes[frame]=length;
+            PackedSizes[frame]=stored;
+        }
+        public const int MaxBytes=960*144*2;
+        byte[] raw;
+        public readonly ushort[] Tile=new ushort[960*144];
+        public void Read(int index){
+            if(FileHandle.Position!=Offsets[index])FileHandle.Position=Offsets[index];
+            if(packed==null){
+                if(raw==null)raw=new byte[MaxBytes];
+                ReadExact(FileHandle,raw,Sizes[index]);
+                Buffer.BlockCopy(raw,0,Tile,0,Sizes[index]);
+                return;
+            }
+            ReadExact(FileHandle,packed,PackedSizes[index]);
+            {
+                UIntPtr decoded;
+                if(!Decompress(decoder,packed,(UIntPtr)PackedSizes[index],Tile,(UIntPtr)Sizes[index],out decoded)||
+                   decoded.ToUInt64()!=(ulong)Sizes[index])throw new InvalidDataException();
+            }
+        }
+        public void Dispose(){
+            if(decoder!=IntPtr.Zero){CloseDecompressor(decoder);decoder=IntPtr.Zero;}
+            FileHandle.Dispose();
+        }
+    }
     // Sparse emission sites sampled from each flame when the atlas is unpacked.
     static volatile ushort[][] inkSources;
     static int InkLoadState;
@@ -219,11 +272,19 @@ partial class Arc
         int width,height;
         readonly int[] output = new int[960*144], xs=new int[960];
         readonly uint[] fx=new uint[960];
-        public void Dispose(){if(image!=null)image.Dispose();image=null;}
-        public Bitmap Resize(int w,int h){
+        GCHandle pixels;
+        public void Dispose(){
+            if(image!=null)image.Dispose();
+            image=null;
+            if(pixels.IsAllocated)pixels.Free();
+        }
+        public Bitmap Resize(int w,int h,FxPart part){
             if(image==null||width!=w||height!=h){
-                Dispose();width=w;height=h;
-                image=new Bitmap(w,h,PixelFormat.Format32bppPArgb);
+                if(image!=null)image.Dispose();
+                width=w;height=h;
+                // A fixed LOH buffer is shared with GDI+. The image never outlives the pin.
+                if(!pixels.IsAllocated)pixels=GCHandle.Alloc(output,GCHandleType.Pinned);
+                image=new Bitmap(w,h,w*4,PixelFormat.Format32bppPArgb,pixels.AddrOfPinnedObject());
                 for(int i=0;i<w;i++){
                     int x=Math.Max(0,Math.Min(959*256-1,((2*i+1)*960*128)/w-128));
                     xs[i]=x>>8;fx[i]=(uint)(x&255);
@@ -247,8 +308,19 @@ partial class Arc
                     dst[k++]=unchecked((int)((((rb0*iy+rb1*ty+round)>>8)&mask)|((ag0*iy+ag1*ty+round)&0xff00ff00)));
                 }
             }
-            var bits=image.LockBits(new Rectangle(0,0,w,h),ImageLockMode.WriteOnly,PixelFormat.Format32bppPArgb);
-            try{Marshal.Copy(dst,0,bits.Scan0,k);}finally{image.UnlockBits(bits);}
+            // Keep the black core intact. Only tint the bright contour of the original atlas.
+            if(part.Palette!=3||part.Glow!=1||part.Bright!=1){
+                int tint=FxRgb(0xff9994,part);
+                int rr=tint>>16,gg=(tint>>8)&255,bb=tint&255;
+                for(int i=0;i<k;i++){
+                    int px=dst[i],l=(px>>16)&255;
+                    if(l<3)continue;
+                    int a=(int)((uint)px>>24);
+                    int lum=Math.Min(a,(int)(l*part.Glow*part.Bright));
+                    if(lum<l)a=Math.Max(0,a-l+lum);
+                    dst[i]=(a<<24)|((lum*rr/255)<<16)|((lum*gg/255)<<8)|lum*bb/255;
+                }
+            }
             return image;
         }
     }
@@ -261,7 +333,7 @@ partial class Arc
         int left=(int)Math.Round(InkDstPts[0].X),bottom=(int)Math.Round(InkDstPts[1].Y);
         int w=Math.Max(1,Math.Min(960,(int)Math.Round(InkDstPts[1].X)-left));
         int h=Math.Max(1,Math.Min(144,(int)Math.Round(bottom-InkDstPts[0].Y)));
-        var layer=(isFooter?accountFire:composerFire).Resize(w,h);
+        var layer=(isFooter?accountFire:composerFire).Resize(w,h,isFooter?Fx.Account:Fx.Fire);
         var hold=g.Save();
         try{
             g.ResetTransform();
@@ -270,44 +342,40 @@ partial class Arc
     }
 
 
-    static ushort[] previousTile;
-    static void InkUnpack(ushort[] data,float alpha) {
+    static int previousTile=-1;
+    static void InkUnpack(FlameStream stream,int index,float alpha) {
         int shade=Math.Min(20,Math.Max(0,(int)(alpha*256+.5f)-236));
-        if(ReferenceEquals(previousTile,data)&&shade==lastShade)return;
+        if(previousTile==index&&shade==lastShade)return;
+        if(previousTile!=index)stream.Read(index);
+        var data=stream.Tile;int length=stream.Sizes[index]/2;
         int j=0;var palette=inkPalette[shade];var d=inkPixels;
         Array.Clear(d,0,d.Length);
-        for(int i=0;i<data.Length;i++){
+        for(int i=0;i<length;i++){
             int v=data[i];if(v>=32768){j+=v-32768;continue;}d[j++]=palette[v];
         }
-        previousTile=data;lastShade=shade;
+        previousTile=index;lastShade=shade;
     }
     static void InkLoadWorker(object unused)
     {
-        var frames=new ushort[InkAtlasTotalFrames][];
+        FlameStream frames=null;
         var sources=new ushort[InkAtlasTotalFrames][];
         try{
-            using(var pack=new BinaryReader(File.OpenRead(Path.Combine(BaseDir,"flame.bin")))){
-                if(pack.ReadInt32()!=0x464c4d32)throw new InvalidDataException();
+            frames=new FlameStream();
+            using(var pack=new BinaryReader(frames.FileHandle,Encoding.UTF8,true)){
+                frames.Open(pack.ReadInt32());
                 int count=pack.ReadInt32();
                 if(count<1||count>32768)throw new InvalidDataException();
                 var colors=new int[count];
                 for(int i=0;i<count;i++)colors[i]=pack.ReadInt32();
-                if(pack.ReadInt32()!=frames.Length)throw new InvalidDataException();
-                var bytes=new byte[960*144*2];
-                for(int f=0;f<frames.Length;f++){
+                if(pack.ReadInt32()!=InkAtlasTotalFrames)throw new InvalidDataException();
+                for(int f=0;f<InkAtlasTotalFrames;f++){
                     int size=pack.ReadInt32();
-                    if(size<=0||size>bytes.Length||(size&1)!=0)throw new InvalidDataException();
-                    int pos=0;
-                    while(pos<size){
-                        int n=pack.Read(bytes,pos,size-pos);
-                        if(n<1)throw new EndOfStreamException();
-                        pos+=n;
-                    }
-                    var src=frames[f]=new ushort[size/2];
-                    Buffer.BlockCopy(bytes,0,src,0,size);
+                    if(size<=0||size>FlameStream.MaxBytes||(size&1)!=0)throw new InvalidDataException();
+                    frames.Index(pack,f,size);
+                    frames.Read(f);var src=frames.Tile;
                     var sites=new List<ushort>(220);
                     int p=0;
-                    for(int i=0;i<src.Length;i++){
+                    for(int i=0;i<size/2;i++){
                         int v=src[i];
                         if(v>=32768){p+=v-32768;continue;}
                         if(v>=count)throw new InvalidDataException();
@@ -326,6 +394,7 @@ partial class Arc
             Interlocked.Exchange(ref InkAtlas,frames);
             Interlocked.Exchange(ref InkLoadState,InkLoadReady);
         }catch{
+            if(frames!=null)frames.Dispose();
             Interlocked.Exchange(ref InkRetryAtTicks,DateTime.UtcNow.Ticks+InkRetryCooldownTicks);
             Interlocked.Exchange(ref InkLoadState,InkLoadFailed);
         }
@@ -467,10 +536,10 @@ partial class Arc
 
         float fade = InkSmoothStep(0f, 0.20f, e);
         float hNorm = 0.43f + 0.57f * (float)Math.Pow(e, 0.78);
-        float dstH = Math.Min(T-3, FireHeight(e) * sc);
+        float dstH=Math.Min(T-3,FireHeight(e)*sc*(isFooter?1:Fx.Fire.Size));
         float atlasAlpha = (.92f+.08f*e);
 
-        ushort[][] atlas = Interlocked.CompareExchange(ref InkAtlas, null, null);
+        var atlas = Interlocked.CompareExchange(ref InkAtlas, null, null);
 
         InterpolationMode oldInterp = g.InterpolationMode;
         PixelOffsetMode oldPixel = g.PixelOffsetMode;
@@ -482,7 +551,7 @@ partial class Arc
             if (atlas != null && atlasAlpha > 0.004f)
             {
                 {
-                    InkUnpack(atlas[InkFrameIndex(t)],atlasAlpha);
+                    InkUnpack(atlas,InkFrameIndex(t),atlasAlpha);
                     g.CompositingQuality = CompositingQuality.HighSpeed;
                     g.InterpolationMode = InterpolationMode.Bilinear;
                     g.PixelOffsetMode = PixelOffsetMode.Half;
@@ -622,7 +691,7 @@ partial class Arc
         float maxRise = -58f;
 
         // Slower, gently cross-faded burst cadence to avoid strobing
-        const double slotDur = 0.24;
+        double slotDur = .24/Fx.Bolt.Speed;
         int tick = (int)Math.Floor(t / slotDur);
         PointF[] trunk = EmberForkBuf;
         PointF[] branch = EmberBranchBuf;
@@ -668,11 +737,11 @@ partial class Arc
                     PointF[] tPts = new PointF[n];
                     Array.Copy(trunk, tPts, n);
 
-                    glowPen.Color = C((int)(78 * alpha), EmberRgbWineDark);
+                    glowPen.Color = C((int)(78*alpha*Fx.Bolt.Glow*Fx.Bolt.Bright),FxRgb(EmberRgbWineDark,Fx.Bolt));
                     glowPen.Width = 2.1f;
                     g.DrawLines(glowPen, tPts);
 
-                    corePen.Color = C((int)(182 * alpha), EmberRgbRubyEdge);
+                    corePen.Color = C((int)(182*alpha*Fx.Bolt.Bright),FxRgb(EmberRgbRubyEdge,Fx.Bolt));
                     corePen.Width = 0.72f;
                     g.DrawLines(corePen, tPts);
 
@@ -691,11 +760,11 @@ partial class Arc
                         {
                             PointF[] bPts = new PointF[bn];
                             Array.Copy(branch, bPts, bn);
-                            glowPen.Color = C((int)(52 * alpha), EmberRgbWineDark);
+                            glowPen.Color = C((int)(52*alpha*Fx.Bolt.Bright*Fx.Bolt.Glow), FxRgb(EmberRgbWineDark,Fx.Bolt));
                             glowPen.Width = 1.4f;
                             g.DrawLines(glowPen, bPts);
 
-                            corePen.Color = C((int)(142 * alpha), EmberRgbWineBright);
+                            corePen.Color = C((int)(142*alpha*Fx.Bolt.Bright), FxRgb(EmberRgbWineBright,Fx.Bolt));
                             corePen.Width = 0.56f;
                             g.DrawLines(corePen, bPts);
                         }
@@ -919,7 +988,8 @@ partial class Arc
         public int Count;
     }
 
-    static bool SoftLutReady;
+    static int lutStyle=-1;
+    static float cachedRingSize;
     static bool SoftTimeInit;
     static double SoftLastT;
     static byte[] SoftP1Core;
@@ -953,6 +1023,8 @@ partial class Arc
     static void DrawRimGlow(Graphics g, int w, int h, double t, float activity, bool busy, double busyElapsed, float heat)
     {
         if (g == null || w < 10 || h < 10) return;
+        var ring=Fx.Ring;
+        if(!ring.On)return;
         SoftEnsureLuts();
         SoftEnsureCache(w, h);
 
@@ -987,7 +1059,7 @@ partial class Arc
                 RimSpeed += (targetSpeed - RimSpeed) * step;
                 if (RimSpeed < SoftIdleSpeed) RimSpeed = SoftIdleSpeed;
                 else if (RimSpeed > SoftWorkSpeed) RimSpeed = SoftWorkSpeed;
-                RimPhase += RimSpeed * dt;
+                RimPhase += RimSpeed * dt*ring.Speed;
             }
         }
 
@@ -998,22 +1070,24 @@ partial class Arc
         // Idle clearly visible (~0.62 at 0.27), busy brighter, typing boosts brightness only (not speed).
         float gain = 0.29f + 0.71f * (float)Math.Pow(a, 0.83);
         float breath = 0.96f + 0.04f * (float)Math.Sin(t * 1.7);
-        float k = gain * breath;
+        float k = gain * breath*ring.Bright;
+        // Double heartbeat; each lobe rides a continuous angular phase.
+        if(ring.Style==3)k*=.52f+.48f*(float)Math.Pow(.5+.5*Math.Sin(RimPhase*Math.PI*6),3);
 
         double u1 = RimPhase - Math.Floor(RimPhase);
         if (u1 < 0.0) u1 += 1.0;
         // Subtle trailing echo tied smoothly to main phase so primary/tail hierarchy stays coherent.
-        double u2 = (u1 + 0.46) % 1.0;
+        double u2 = ring.Style==1?(1.62-u1)%1:(u1+.5)%1;
 
         int sh1 = (int)(u1 * SoftLutN) & SoftLutMask;
         int sh2 = (int)(u2 * SoftLutN) & SoftLutMask;
 
         int kCore = SoftClampI(256f * k);
-        int kMid  = SoftClampI(256f * (0.96f * k));
-        int kFog  = SoftClampI(256f * (0.98f * k));
-        int kWine = SoftClampI(256f * (0.94f * k));
-        int kSec  = SoftClampI(76f * k);
-        int baseA = SoftClampI(20f + 16f * a);
+        int kMid=SoftClampI(240f*k*ring.Glow);
+        int kFog=SoftClampI(255f*k*ring.Glow);
+        int kWine=SoftClampI(235f*k*ring.Glow);
+        int kSec=SoftClampI((ring.Style==1?215:ring.Style==3?142:0)*k);
+        int baseA=SoftClampI((ring.Style==4?96:11)*ring.Bright);
 
         SoftRenderStrip(SoftCorners, sh1, sh2, kCore, kMid, kFog, kWine, kSec, baseA);
         SoftRenderStrip(SoftHoriz,   sh1, sh2, kCore, kMid, kFog, kWine, kSec, baseA);
@@ -1051,64 +1125,36 @@ partial class Arc
 
     static void SoftEnsureLuts()
     {
-        if (SoftLutReady) return;
+        int style=Fx.Ring.Style;
+        if(lutStyle==style)return;
+        lutStyle=style;
         SoftP1Core = new byte[SoftLutN];
         SoftP1Mid  = new byte[SoftLutN];
         SoftP1Fog  = new byte[SoftLutN];
         SoftP1Wine = new byte[SoftLutN];
         SoftP2     = new byte[SoftLutN];
 
-        // One dominant deep dark-red comet with rich tapered tail (0.62 -> 1.00), peak near 0.945.
-        const double tailStart = 0.620;
-        const double peakPos = 0.945;
-        for (int i = 0; i < SoftLutN; i++)
-        {
-            double u = (double)i / SoftLutN;
-            double env = 0.0;
-            double coreEnv = 0.0;
-            double wineEnv = 0.0;
-            if (u >= tailStart && u < peakPos)
-            {
-                double x = (u - tailStart) / (peakPos - tailStart);
-                double sm = x * x * (3.0 - 2.0 * x);
-                env = Math.Pow(x, 1.85) * 0.70 + sm * 0.30;
-                coreEnv = Math.Pow(x, 2.15);
-                if (x < 0.94)
-                {
-                    double wx = x / 0.94;
-                    wineEnv = Math.Sin(Math.PI * wx) * Math.Pow(x, 0.90);
-                }
-            }
-            else if (u >= peakPos)
-            {
-                double x = (1.0 - u) / (1.0 - peakPos);
-                if (x < 0.0) x = 0.0;
-                double sm = x * x * (3.0 - 2.0 * x);
-                env = Math.Pow(sm, 1.15);
-                coreEnv = Math.Pow(sm, 1.30);
-            }
-
-            SoftP1Core[i] = SoftToByte(coreEnv);
-            SoftP1Mid[i]  = SoftToByte(Math.Pow(env, 1.02));
-            SoftP1Fog[i]  = SoftToByte(Math.Pow(env, 0.80));
-            SoftP1Wine[i] = SoftToByte(wineEnv);
-
-            // Subtle trailing glow echo that stays subordinate to the main comet.
-            double e2 = 0.0;
-            if (u < 0.135)
-            {
-                double x2 = u / 0.135;
-                e2 = Math.Pow(Math.Sin(Math.PI * x2), 1.65);
-            }
-            SoftP2[i] = SoftToByte(e2);
+        // A narrow comet, B opposing arcs, C a widely diffused wash,
+        // D a twin beat with a trailing pulse, E three evenly spaced crescents.
+        for(int i=0;i<SoftLutN;i++){
+            double u=(double)i/SoftLutN;
+            double d=u<.5?u:u-1;
+            double width=style==0?(d<0?.057:.012):style==1?.052:style==2?.162:style==3?.095:.060;
+            if(style==4)d-=Math.Round(3*d)/3;
+            double env=Math.Exp(-d*d/(2*width*width));
+            double secondary=style==1?Math.Exp(-d*d/.003):Math.Exp(-d*d/.007);
+            SoftP1Core[i]=SoftToByte(Math.Pow(env,style==2?1.4:2.2)*(style==2?.48:1));
+            SoftP1Mid[i]=SoftToByte(env*(style==0?.55:1));
+            SoftP1Fog[i]=SoftToByte(Math.Pow(env,.7)*(style==0?.4:1));
+            SoftP1Wine[i]=SoftToByte(env*env);
+            SoftP2[i]=SoftToByte(secondary);
         }
-
-        SoftLutReady = true;
     }
 
     static void SoftEnsureCache(int w, int h)
     {
-        if (SoftCorners != null && SoftW == w && SoftH == h) return;
+        if (SoftCorners != null && SoftW == w && SoftH == h && cachedRingSize==Fx.Ring.Size)return;
+        cachedRingSize=Fx.Ring.Size;
 
         SoftDisposeStrip(ref SoftCorners);
         SoftDisposeStrip(ref SoftHoriz);
@@ -1260,10 +1306,11 @@ partial class Arc
                 float win = winIn * winOut;
 
                 // Gaussian radial profiles: tight ~1.7px dark-red core, rich ~5.3px mid transition, ~16px deep fog.
-                double cVal = Math.Exp(-0.5 * (sd / 0.74) * (sd / 0.74)) * win;
-                double mOff = sd - 0.9;
+                double dist=sd/cachedRingSize;
+                double cVal=Math.Exp(-.5*dist*dist)*win;
+                double mOff = dist - 0.9;
                 double mVal = Math.Exp(-0.5 * (mOff / 2.25) * (mOff / 2.25)) * win;
-                double fOff = sd - 4.6;
+                double fOff = dist - 4.6;
                 double fVal = Math.Exp(-0.5 * (fOff / 6.2) * (fOff / 6.2)) * winInFog * winOut;
 
                 byte bc = SoftToByte(cVal);
@@ -1328,7 +1375,13 @@ partial class Arc
         byte[] p1f = SoftP1Fog;
         byte[] p1w = SoftP1Wine;
         byte[] p2 = SoftP2;
+        var ring=Fx.Ring;
+        int tint=FxRgb(0xff0b19,ring);
+        int tr=tint>>16,tg=(tint>>8)&255,tb=tint&255;
+        int gain=ring.Style==0?169:ring.Style==1?153:ring.Style==2?150:ring.Style==3?172:147;
 
+        bool bolt=Fx.Bolt.On&&Clock.ElapsedMilliseconds-LastArcMs()<480;
+        int topEnd=SoftLutN*SoftW/(2*(SoftW+SoftH));
         for (int i = 0; i < n; i++)
         {
             int p = ph[i];
@@ -1347,8 +1400,13 @@ partial class Arc
             int raw=(f*22+m*36+w*18+c*68)>>8;
             int r=raw<=45?raw:45+(raw-45)*65/(raw+21);
             r=Math.Min(a,r);
-            int green=r*4/96, blue=r*9/96;
-            buf[dst[i]] = (a << 24) | (r << 16) | (green << 8) | blue;
+            int amount=gain;
+            if(p<topEnd){
+                if(Fx.Fire.On && p>topEnd*36/100)amount=amount*42/100;
+                if(bolt)amount=amount*26/100;
+            }
+            r=r*amount>>8;a=a*amount>>8;
+            buf[dst[i]]=(a<<24)|((r*tr/255)<<16)|((r*tg/255)<<8)|r*tb/255;
         }
 
         BitmapData bd = s.Bmp.LockBits(new Rectangle(0, 0, s.W, s.H), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
@@ -1388,7 +1446,7 @@ partial class Arc
     }
 
 
-    static double fireStamp=-1, firePhase;
+    static double fireStamp=-1, firePhase, accountPhase;
     static float fireLevel,fireSpeed;
     static float LevelAt(int e){return e>=1 && e<=5 ? (e-1)*.25f : .33f;}
     static float PowerFire(bool busy, int level, double seconds)
@@ -1421,7 +1479,7 @@ partial class Arc
     static void AdvanceFire(Scene sc,double t) {
         if(t==fireStamp)return;
         float target=sc.Busy ? WorkingHeat(sc,t) : IdleFire(sc.Effort);
-        float speed=FireRate(sc.Busy,sc.Effort,target);
+        float speed=FireRate(sc.Busy,sc.Effort,target)*Fx.Fire.Speed;
         double dt=t-fireStamp;
         if (fireStamp<0 || dt<0) {firePhase=t;fireLevel=target;fireSpeed=speed;}
         else {
@@ -1430,6 +1488,7 @@ partial class Arc
             fireSpeed+=(speed-fireSpeed)*(float)(1-Math.Exp(-dt/.18));
             fireLevel+=(target-fireLevel)*(float)(1-Math.Exp(-dt/(target<fireLevel?.24:.13)));
             firePhase+=dt*.5*(old+fireSpeed);
+            accountPhase+=dt*FireRate(sc.Busy,sc.Effort,target)*Fx.Account.Speed;
         }
         fireStamp=t;
     }
@@ -1488,7 +1547,7 @@ partial class Arc
                     // Hard safety clip: strictly inside top headroom (top padding .. +1.5), zero bleed into editor interior
                     g.SetClip(new RectangleF(-16f, -T+1f, w+32f, T+.5f), CombineMode.Intersect);
 
-                    if (energy > 0.015f)
+                    if (Fx.Fire.On && energy > 0.015f)
                     {
                         float x1 = w - Math.Max(20f, 22f * scale);
                         float span = Math.Min(685f, w * .62f);
@@ -1496,9 +1555,9 @@ partial class Arc
                     }
 
                     // Hairline dark-red lightning forks complementing the existing typing arc
-                    if (hasTypingForks)
+                    if (Fx.Bolt.On && hasTypingForks)
                     {
-                        EmberDrawTypingForks(g, w, t, typing, scale);
+                        EmberDrawTypingForks(g, w, t, typing, scale*Fx.Bolt.Size);
                     }
                 }
                 finally
@@ -1679,37 +1738,32 @@ partial class Arc
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TranslateTransform(L, T);
 
-        float x = w * (0.5f + 0.412f * S(t * 0.84));
-        float a = 0.5f + 0.5f * S(t * 1.68);
-        Bloom(g, x, -1, 122, 6, 0x280103, 75 + (int)(34 * a));
-        Bloom(g, x, -1.4f, 76, 1.65f, 0x5d0309, 86 + (int)(65 * a));
-        Bloom(g, w - x, h + 1, 65, 2, 0x3b0105, 75);
-
         DrawComposerTools(g, sc, t);
-        double sinceInput = t - Interlocked.Read(ref lastKeyMs)/1000.0;
+        double sinceInput = t - LastArcMs()/1000.0;
         float busyHeat=WorkingHeat(sc,t);
         float rimPower = Math.Max(sc.Busy ? 0.58f + busyHeat * 0.42f : .27f, EmberTypingHeat(sinceInput));
         double busyElapsed = sc.Busy ? Math.Max(0.0, t - sc.Started) : 0.0;
         DrawRimGlow(g, w, h, t, rimPower, sc.Busy, busyElapsed, sc.Busy ? busyHeat : 0f);
 
-        double typing = t - Interlocked.Read(ref lastKeyMs) / 1000.0;
+        double typing = t - LastArcMs() / 1000.0;
         EmberComposer(g, sc, t, w, h, typing);
-        if (typing >= -0.05 && typing < 0.86)
+        if (Fx.Bolt.On && typing >= -0.05 && typing < 0.86)
         {
             if (typing < 0) typing = 0;
             float strength = (float)Math.Exp(-Math.Max(0, typing - 0.075) * 5.4);
-            int tick = (int)(t * 6);
+            double boltRate=6*Fx.Bolt.Speed;
+            int tick=(int)(t*boltRate);
             for (int k = tick - 4; k <= tick; k++)
             {
-                float elapsed = (float)(t - k / 6.0);
+                float elapsed = (float)(t - k / boltRate);
                 if (elapsed < 0 || elapsed > typing + 0.22) continue;
                 float cx = ArcPos(k, w);
-                float span = Math.Min(93, Math.Min(cx - 14, w - cx - 14));
+                float span = Math.Min(93*Fx.Bolt.Size, Math.Min(cx - 14, w - cx - 14));
                 if (span < 12) continue;
-                float fade = (float)Math.Exp(-elapsed * 7) * strength;
-                Bloom(g, cx, -1, span * 1.6f, 21, 0x3c0004, (int)(148 * fade));
-                Bloom(g, cx, -2, span, 6, 0x64020b, (int)(219 * fade));
-                Bloom(g, cx, -2, 39, 2.5f, 0x960c15, (int)(251 * fade));
+                float fade = (float)Math.Exp(-elapsed * 7) * strength*Fx.Bolt.Bright;
+                Bloom(g, cx, -1, span * 1.6f, 21, FxRgb(0x3c0004,Fx.Bolt), (int)(148 * fade * Fx.Bolt.Glow));
+                Bloom(g, cx, -2, span, 6, FxRgb(0x64020b,Fx.Bolt), (int)(219 * fade * Fx.Bolt.Glow));
+                Bloom(g, cx, -2, 39, 2.5f, FxRgb(0x960c15,Fx.Bolt), (int)(251 * fade * Fx.Bolt.Glow));
 
                 var r = new Random(k * 771);
                 if (elapsed < 0.196f)
@@ -1734,20 +1788,20 @@ partial class Arc
                             using (var wire = new GraphicsPath())
                             {
                                 wire.AddLines(fork.ToArray());
-                                Stroke(g, wire, 0x58020a, (int)(87 * fade), 2.6f);
-                                Stroke(g, wire, 0xac1c20, (int)(194 * fade), 0.83f);
+                                Stroke(g, wire, FxRgb(0x58020a,Fx.Bolt), (int)(87 * fade * Fx.Bolt.Glow), 2.6f);
+                                Stroke(g, wire, FxRgb(0xac1c20,Fx.Bolt), (int)(194 * fade), 0.83f);
                             }
                         }
-                        Stroke(g, path, 0x320104, (int)(22 * fade), 19);
-                        Stroke(g, path, 0x500209, (int)(51 * fade), 10);
-                        Stroke(g, path, 0x70030d, (int)(166 * fade), 4);
-                        Stroke(g, path, 0x930916, (int)(250 * fade), 2.2f);
-                        Stroke(g, path, 0xc52c33, (int)(255 * Math.Sqrt(fade)), 1.15f);
+                        Stroke(g, path, FxRgb(0x320104,Fx.Bolt), (int)(22 * fade * Fx.Bolt.Glow), 19);
+                        Stroke(g, path, FxRgb(0x500209,Fx.Bolt), (int)(51 * fade * Fx.Bolt.Glow), 10);
+                        Stroke(g, path, FxRgb(0x70030d,Fx.Bolt), (int)(166 * fade * Fx.Bolt.Glow), 4);
+                        Stroke(g, path, FxRgb(0x930916,Fx.Bolt), (int)(250 * fade), 2.2f);
+                        Stroke(g, path, FxRgb(0xc52c33,Fx.Bolt), (int)(255 * Math.Sqrt(fade)), 1.15f);
                     }
                     foreach (float x0 in new[] { cx - span, cx + span })
                     {
-                        Bloom(g, x0, -2, 29, 10, 0x68030d, (int)(220 * fade));
-                        Bloom(g, x0, -2, 12, 3, 0x9a0a12, (int)(245 * fade));
+                        Bloom(g, x0, -2, 29, 10, FxRgb(0x68030d,Fx.Bolt), (int)(220 * fade * Fx.Bolt.Glow));
+                        Bloom(g, x0, -2, 12, 3, FxRgb(0x9a0a12,Fx.Bolt), (int)(245 * fade * Fx.Bolt.Glow));
                     }
                 }
 
@@ -1763,7 +1817,7 @@ partial class Arc
                     float py = -2 - vy * elapsed + 310 * elapsed * elapsed;
                     if (py > 0 || px < 1 || px > w) continue;
                     int alpha = (int)(255 * (1 - q) * Math.Min(1, strength * 3));
-                    Bloom(g, px, py, 3.4f, 3.4f, 0x500108, alpha / 2);
+                    Bloom(g, px, py, 3.4f, 3.4f, FxRgb(0x500108,Fx.Bolt), alpha / 2);
                     using (var pen = new Pen(C(alpha, q < 0.19f ? 0xb51c23 : q < 0.53f ? 0x850711 : 0x61050c), j % 9 == 0 ? 0.98f : 0.54f))
                     {
                         g.DrawLine(pen, px, py, px - vx * 0.011f, py + (vy - 620 * elapsed) * 0.011f);

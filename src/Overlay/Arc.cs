@@ -34,6 +34,22 @@ partial class Arc : Form
         int cloaked;
         return DwmGetWindowAttribute(h,14,out cloaked,4)!=0 || cloaked==0;
     }
+    // Only suspend on positive evidence of complete coverage. Partial overlap or
+    // loss of focus must never turn off the effects on the visible part of Codex.
+    static volatile bool hostCovered;
+    static bool FullyCovered(IntPtr host) {
+        Rectangle client=GetClientScreenRect(host,GetWindowScreenRect(host));
+        if(client.IsEmpty)return false;
+        int remaining=48;
+        for(IntPtr w=GetWindow(host,3);w!=IntPtr.Zero&&remaining-->0;w=GetWindow(w,3)){
+            if(!HostVisible(w)||(GetWindowLong(w,-20)&(WS_EX_LAYERED|WS_EX_TRANSPARENT))!=0)continue;
+            uint pid;GetWindowThreadProcessId(w,out pid);
+            if(pid==ownPid)continue;
+            Rectangle bounds=GetWindowScreenRect(w);
+            if(bounds.Contains(client)&&GetClientScreenRect(w,bounds).Contains(client))return true;
+        }
+        return false;
+    }
     static IntPtr FindVisibleHost(){
         IntPtr h=activeTargetHwnd;
         if(HostVisible(h) && IsTargetCodexWindow(h))return h;
@@ -49,30 +65,47 @@ partial class Arc : Form
     static bool stackDirty=true;
     long stackCheck;
     Form[] panes;
+    // One Z-order transaction per activation. Never raise skin windows above a
+    // different foreground app or briefly expose the host between individual moves.
+    readonly IntPtr[] layerOrder=new IntPtr[8];
     void ArrangePanes(IntPtr host) {
         if(host==IntPtr.Zero||!IsWindow(host))return;
         long ms=Clock.ElapsedMilliseconds;
         if(!stackDirty && ms-stackCheck<85)return;
-        stackDirty=false;
-        stackCheck=ms;
+        stackDirty=false;stackCheck=ms;
         if(panes==null)panes=new Form[]{irisPane,this,topPane,sidePane,sideFirePane,dustPane};
-        IntPtr below=host;
-        foreach(Form pane in panes) {
-            if(!pane.Visible)continue;
-            IntPtr h=pane.Handle, above=GetWindow(below,3);
-            if(above!=h) {
-                // HWND_TOP leaves a non-topmost window below all topmost windows.
-                if(above!=IntPtr.Zero && (GetWindowLong(above,-20)&8)!=0) above=IntPtr.Zero;
-                SetWindowPos(h,above,0,0,0,0,PositionFlags|1|2);
-            }
-            below=h;
+        int count=0;
+        foreach(Form pane in panes)if(pane.Visible&&!pane.IsDisposed)layerOrder[count++]=pane.Handle;
+        if(quickMenu!=null&&!quickMenu.IsDisposed&&quickMenu.Visible)layerOrder[count++]=quickMenu.Handle;
+        if(drawer!=null&&!drawer.IsDisposed&&drawer.Visible&&GetForegroundWindow()==host)
+            layerOrder[count++]=drawer.Handle;
+        if(count==0)return;
+        IntPtr above=GetWindow(host,3);
+        bool ordered=true;
+        for(int n=0;n<count;n++){
+            if(above!=layerOrder[n]){ordered=false;break;}
+            above=GetWindow(above,3);
         }
-        if(quickMenu!=null && quickMenu.Visible){
-            var q=quickMenu.Handle;var above=GetWindow(below,3);
-            if(above!=q){
-                if(above!=IntPtr.Zero&&(GetWindowLong(above,-20)&8)!=0)above=IntPtr.Zero;
-                SetWindowPos(q,above,0,0,0,0,PositionFlags|1|2);
-            }
+        if(ordered)return;
+        // Skip remaining members if part of the group was already in place.
+        while(above!=IntPtr.Zero&&Array.IndexOf(layerOrder,above,0,count)>=0)above=GetWindow(above,3);
+        if(above!=IntPtr.Zero&&(GetWindowLong(above,-20)&8)!=0)above=IntPtr.Zero;
+        // DeferWindowPos rejects SWP_NOSENDCHANGING (87). Limit the batch
+        // to NOMOVE, NOSIZE, NOACTIVATE and NOOWNERZORDER.
+        const uint orderFlags=1|2|16|0x200;
+        IntPtr first=above;
+        IntPtr batch=BeginDeferWindowPos(count);
+        for(int n=count-1;n>=0&&batch!=IntPtr.Zero;n--){
+            var h=layerOrder[n];
+            batch=DeferWindowPos(batch,h,above,0,0,0,0,orderFlags);
+            above=h;
+        }
+        if(batch!=IntPtr.Zero&&EndDeferWindowPos(batch))return;
+        stackDirty=true;
+        if(first!=IntPtr.Zero&&!IsWindow(first))return;
+        for(int n=count-1;n>=0;n--){
+            if(!SetWindowPos(layerOrder[n],first,0,0,0,0,PositionFlags|1|2))break;
+            first=layerOrder[n];
         }
     }
     // Sub-millisecond resolution without spinning or raising the global clock when in the background.
@@ -106,7 +139,7 @@ partial class Arc : Form
     class Pin {
         public IntPtr Host;public AutomationElement Body;
         public Rectangle BodyBox,Window,ThreadBox;
-        public double At;public long Revision,EffortStamp;
+        public double At,ReadyAt;public long Revision,EffortStamp;
         public int Effort;
     }
     static volatile Pin position;
@@ -117,11 +150,16 @@ partial class Arc : Form
     static bool BodyOK(Rectangle r, Rectangle win) {
         return r.Width>=212&&r.Width<=7000&&r.Height>=46&&r.Height<=2000&&win.Contains(r);
     }
-    static AutomationElement FindThreadPane(AutomationElement e) {
-        try {for(int i=0;i<12&&e!=null;i++,e=TreeWalker.RawViewWalker.GetParent(e)){
-            string c=e.Current.ClassName;
-            if(c!=null && c.Contains("thread-scroll-container"))return e;
-        }}catch{}return null;
+    static void ApplyMainPanel(Scene scene,Rectangle viewport){
+        var panel=Rectangle.Intersect(scene.ClientRect,viewport);
+        if(panel.Width<160||!panel.Contains(scene.EditorRect))return;
+        scene.ChatPanelRect=panel;
+        int top=scene.MenuBarLineY;
+        int line=panel.Top-top>12?panel.Top-1:scene.HeaderLineY;
+        scene.HeaderLineY=line;
+        scene.HeaderLineLeft=panel.Left+6;scene.HeaderLineRight=panel.Right-6;
+        scene.TopChromeBounds=Rectangle.FromLTRB(panel.Left,Math.Max(scene.ClientRect.Top,top-10),
+            panel.Right,Math.Min(panel.Bottom,Math.Max(line,top)+14));
     }
     static void QueueFollow() {
         if (mainHwnd!=IntPtr.Zero && Interlocked.Exchange(ref followPending,1)==0)
@@ -139,6 +177,7 @@ partial class Arc : Form
         using(var timer=new TickWait())
         while(running) {
             var h=activeTargetHwnd;
+            if(hostCovered&&!targetInForeground){followWake.WaitOne(250);continue;}
             if(isMoveSizing&&h!=IntPtr.Zero){
                 Rectangle actual=GetWindowScreenRect(h);
                 if(actual!=dragObserved){dragObserved=actual;QueueFollow();}
@@ -177,12 +216,20 @@ partial class Arc : Form
                 bool moved=!same || old.BodyBox!=box || old.Window!=win;
                 if(moved && body==cachedComposer && h==activeTargetHwnd){
                     bool resize=!same || box.Size!=old.BodyBox.Size;
+                    // When only the editor height changes the verified shell is unchanged.
+                    // Avoid an extra cross-process round trip on the critical path.
+                    bool sameColumn=same && old.Window==win && old.BodyBox.Left==box.Left &&
+                        old.BodyBox.Width==box.Width && old.ThreadBox.Contains(box);
                     var first=new Pin{Host=h,Body=body,BodyBox=box,
-                        ThreadBox=same?old.ThreadBox:Rectangle.Empty,Window=win,Effort=same?old.Effort:0,EffortStamp=same?old.EffortStamp:0,At=now,
+                        ThreadBox=sameColumn?old.ThreadBox:ReadBox(threadPane),Window=win,Effort=same?old.Effort:0,EffortStamp=same?old.EffortStamp:0,At=now,
                         Revision=Interlocked.Increment(ref changeCount)};
-                    if(resize)Interlocked.Exchange(ref burstGeometryUntil,Clock.ElapsedMilliseconds+57);
+                    if(!first.ThreadBox.Contains(box)){scanWake.Set();continue;}
+                    if(body!=cachedComposer||h!=activeTargetHwnd)continue;
+                    first.ReadyAt=Clock.Elapsed.TotalMilliseconds;
+                    if(resize&&same)Interlocked.Exchange(ref burstGeometryUntil,Clock.ElapsedMilliseconds+160);
                     position=first;old=first;same=true;
                     QueueFollow();
+                    if(resize && old!=null)RequestPlate(box.Width,box.Height);
                     PulseGeometry(500);
                     if(now>scanAt){scanWake.Set();scanAt=now+85;}
                     threadAt=0;
@@ -203,10 +250,10 @@ partial class Arc : Form
                 if (now>=threadAt) {
                     threadAt=now+(hot?96:230);
                     pane=ReadBox(threadPane);
-                    if(!pane.IsEmpty&&(pane.Left>box.Left||pane.Right<box.Right))pane=Rectangle.Empty;
+                    if(!pane.Contains(box)){scanWake.Set();continue;}
                 }
                 if (body==cachedComposer && h==activeTargetHwnd && (old.ThreadBox!=pane||effort!=old.Effort)) {
-                    position=new Pin{Host=h,Body=body,BodyBox=box,ThreadBox=pane,Window=win,Effort=effort,EffortStamp=effortStamp,At=old.At,Revision=old.Revision};
+                    position=new Pin{Host=h,Body=body,BodyBox=box,ThreadBox=pane,Window=win,Effort=effort,EffortStamp=effortStamp,At=old.At,ReadyAt=old.ReadyAt,Revision=old.Revision};
                     uiWake.Set();
                 }
                 Interlocked.Exchange(ref positionCostUs,(long)((Clock.Elapsed.TotalMilliseconds-now)*1000));
@@ -235,21 +282,14 @@ partial class Arc : Form
             s.ModelRect.Offset(r.Right-old.Right,r.Bottom-old.Bottom);
             if(!r.Contains(s.ModelRect))s.ModelRect=Rectangle.Empty;
         }
-        if(!pin.ThreadBox.IsEmpty) {
-            Rectangle panel=Rectangle.Intersect(s.ClientRect,pin.ThreadBox);
-            s.ChatPanelRect=panel;
-            if(!panel.IsEmpty&&panel.Top>s.ClientRect.Top+35){
-                s.HeaderLineLeft=panel.Left+6;s.HeaderLineRight=panel.Right-6;
-                s.HeaderLineY=panel.Top-1;
-                s.TopChromeBounds=Rectangle.FromLTRB(s.ClientRect.Left,Math.Max(s.ClientRect.Top,s.MenuBarLineY-6),panel.Right,Math.Min(panel.Bottom,panel.Top+14));
-            }
-        }
+        if(!pin.ThreadBox.IsEmpty)ApplyMainPanel(s,pin.ThreadBox);
+        else if(!s.ChatPanelRect.IsEmpty && s.ChatPanelRect.Contains(r))ApplyMainPanel(s,s.ChatPanelRect);
         return s;
     }
     Scene Pinned(Scene s,IntPtr h) {
         var q=position;
         if(q==null||q.Host!=h)return s;
-        if(q.BodyBox.IsEmpty||q.Body!=cachedComposer)return null;
+        if(q.BodyBox.IsEmpty||q.Body!=cachedComposer||!q.ThreadBox.Contains(q.BodyBox))return null;
         if(drawnPin!=q || s!=baseScene) {
             pinScene=AlignScene(s,q);baseScene=s;drawnPin=q;
         }
@@ -261,7 +301,14 @@ partial class Arc : Form
         lastPinRevision=p.Revision;
         long elapsed=(long)((Clock.Elapsed.TotalMilliseconds-p.At)*1000);
         Interlocked.Exchange(ref appliedUs,elapsed);
-        if(p.Revision>1){settledCount++;peakApply=Math.Max(peakApply,elapsed);}
+        if(p.Revision>1){
+            pins.Add(elapsed/1000.0);
+            if(p.ReadyAt>=p.At){
+                pinReads.Add(p.ReadyAt-p.At);
+                pinApplies.Add(Math.Max(0,elapsed/1000.0-(p.ReadyAt-p.At)));
+            }
+            settledCount++;peakApply=Math.Max(peakApply,elapsed);
+        }
     }
     void QuickPin() {
         Interlocked.Exchange(ref followPending,0);
@@ -271,8 +318,9 @@ partial class Arc : Form
         var pin=position;
         if(pin==null||pin.Host!=activeTargetHwnd||!HostVisible(pin.Host))return;
         if(pin.BodyBox.IsEmpty||pin.Body!=cachedComposer) {
-            irisPane.HideSafe();
-            if(Visible)Hide();dustPane.HideSafe();return;
+            // The renderer owns the bounded remount grace period.
+            if(quickMenu!=null)quickMenu.Hide();
+            uiWake.Set();return;
         }
         Rectangle actual=GetWindowScreenRect(Handle);
         Rectangle wanted=new Rectangle(pin.BodyBox.Left-L,pin.BodyBox.Top-T,pin.BodyBox.Width+2*L,pin.BodyBox.Height+T+20);
@@ -300,13 +348,14 @@ partial class Arc : Form
             using(var p=new Pen(C(48,0x380306),3f)) g.DrawPath(p,edge);
         }
         AdvanceFire(sc,t);
-        InkBand(g,w-Math.Min(680,w*.63f)-20,w-20,0,1,t==fireStamp?firePhase:t,fireLevel);
+        if(Fx.Fire.On)InkBand(g,w-Math.Min(680,w*.63f)-20,w-20,0,1,t==fireStamp?firePhase:t,fireLevel);
         g.Flush();
         var pt=new Point(r.Left-L,r.Top-T);var size=new Size(quickSurf.Width,quickSurf.Height);var zero=Point.Empty;
         int blend=BLEND_PREMUL_255;
         if (UpdateLayeredWindow(Handle,IntPtr.Zero,ref pt,ref size,quickSurf.Hdc,ref zero,0,ref blend,ULW_ALPHA)) {
             if(!Visible){Show();stackDirty=true;}
             var pin=position;if(pin!=null&&pin.BodyBox==r)RecordPin(pin);
+            MarkSubmission(targetInForeground);
         }
     }
 
@@ -322,10 +371,14 @@ partial class Arc : Form
     Rectangle[] maskBoxes=new Rectangle[6];
     bool[] masked=new bool[6];
     long maskCheck;
+    Rectangle maskMain,maskEditor;
     void ApplyMasks(){
         if(panes==null)return;
         var cuts=cutouts; long now=Clock.ElapsedMilliseconds;
-        bool changed=cuts!=maskedCuts;
+        Rectangle main=live==null?Rectangle.Empty:live.ChatPanelRect;
+        Rectangle editor=live==null?Rectangle.Empty:live.EditorRect;
+        bool changed=cuts!=maskedCuts||maskMain!=main||maskEditor!=editor;
+        maskMain=main;maskEditor=editor;
         if(!changed && (cuts.Length==0 || now-maskCheck<12))return;
         maskCheck=now;maskedCuts=cuts;
         for(int i=0;i<panes.Length;i++) {
@@ -336,6 +389,10 @@ partial class Arc : Form
             if(!changed && maskBoxes[i]==box)continue;
             maskBoxes[i]=box;
             IntPtr full=IntPtr.Zero;
+            if(!main.IsEmpty && (pane==this||pane==irisPane||pane==dustPane) &&
+                (box.Left<main.Left||box.Right>main.Right)){
+                full=CreateRectRgn(Math.Max(0,main.Left-box.Left),0,Math.Min(box.Width,main.Right-box.Left),box.Height);
+            }
             foreach(var c in cuts) {
                 if(!box.IntersectsWith(c))continue;
                 if(full==IntPtr.Zero)full=CreateRectRgn(0,0,box.Width,box.Height);
@@ -348,29 +405,34 @@ partial class Arc : Form
             }
         }
     }
-    static Rectangle FlyoutBox(AutomationElement el,Rectangle win,bool fromQuota){
-        Rectangle fallback=Rectangle.Empty;
+    // A Chromium menu inside the host HWND has no Win32 z-order of its own.
+    // Punch through only a measured UIA popup, never an estimated hover area.
+    static Rectangle FlyoutBox(AutomationElement el,Rectangle win){
         try{
             for(int i=0;i<10&&el!=null;i++,el=TreeWalker.RawViewWalker.GetParent(el)){
-                var b=ReadBox(el);
-                if(b.IsEmpty || b.Width<86 || b.Height<22)continue;
-                if(b.Width>=win.Width*.96&&b.Height>=win.Height*.80)break;
+                var box=ReadBox(el);
+                if(box.Width<16 || box.Height<12)continue;
+                if(box.Width>=win.Width*.96&&box.Height>=win.Height*.8)break;
                 var c=(el.Current.ClassName??"").ToLowerInvariant();
                 var k=el.Current.ControlType;
-                if(c.Contains("thread-scroll-container")||c.Contains("composerlayoutbody")||c.Contains("sidebar-item"))break;
-                if(c.Contains("popover")||c.Contains("popper")||c.Contains("floating-ui")||c.Contains("shadow-pop")||c.Contains("dialog-content")||
-                   c.Contains("bg-token-dropdown")||c.Contains("tooltip")||k==ControlType.Menu||k==ControlType.ToolTip||
-                   k==ControlType.List || (c.Contains("shadow-")&&(c.Contains("rounded")||c.Contains("border-token")))){
-                    if(b.Width<win.Width*.91&&b.Height<win.Height*.93&&(!fromQuota||b.Height>100))return b;
-                }
-                if(fromQuota && b.Height>110 && b.Width>=210 && b.Width<760 && b.Height<760)fallback=b;
+                if(c.Contains("thread-scroll-container")||c.Contains("composerlayoutbody")||
+                   c.Contains("sidebar-item")||c.Contains("app-shell-main-content"))break;
+                if(k==ControlType.ToolTip||k==ControlType.Menu||c.Contains("popover")||
+                   c.Contains("popper")||c.Contains("floating-ui")||c.Contains("shadow-pop")||
+                   c.Contains("dialog-content")||c.Contains("bg-token-dropdown")||c.Contains("tooltip")||
+                   c.Contains("hover-card")||c.Contains("hovercard")||
+                   (c.Contains("shadow-")&&c.Contains("rounded")&&(c.Contains("fixed")||c.Contains("z-50"))))
+                    return box;
             }
         }catch{}
-        return fallback;
+        return Rectangle.Empty;
+    }
+    static Rectangle PopupAt(IntPtr host,Rectangle win,Point p){
+        if(!win.Contains(p)||GetAncestor(WindowFromPoint(p),2)!=host)return Rectangle.Empty;
+        return FlyoutBox(AutomationElement.FromPoint(new System.Windows.Point(p.X,p.Y)),win);
     }
     static void AddCut(List<Rectangle> cuts,Rectangle rect,Rectangle win) {
-        if(rect.IsEmpty)return;
-        rect.Inflate(5,5); rect=Rectangle.Intersect(rect,win);
+        rect=Rectangle.Intersect(rect,win);
         if(rect.Width>10&&rect.Height>10&&!cuts.Contains(rect))cuts.Add(rect);
     }
     static bool SameCuts(Rectangle[] a,List<Rectangle>b) {
@@ -385,14 +447,19 @@ partial class Arc : Form
             new PropertyCondition(AutomationElement.NameProperty,"Manage usage"),
             new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Menu),
             new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.ToolTip));
-        Point last=new Point(-1,-1);double nextSearch=0,hold=0,quotaSince=0;
-        Rectangle over=Rectangle.Empty;
+        Point last=new Point(-1,-1);double nextSearch=0,hold=0,nextProbe=0;
+        Rectangle over=Rectangle.Empty,preview=Rectangle.Empty;
+        var cuts=new List<Rectangle>();
         var discovered=new List<Rectangle>();
         while(running){
             try{
                 IntPtr h=activeTargetHwnd;
                 if (!targetInForeground||h==IntPtr.Zero||!HostVisible(h)){
-                    cutouts=noCuts;discovered.Clear();over=Rectangle.Empty;last=new Point(-1,-1);quotaSince=0;
+                    if(cutouts.Length>0){
+                        cutouts=noCuts;
+                        if(mainHwnd!=IntPtr.Zero)PostMessage(mainHwnd,WM_ARC_MASK,IntPtr.Zero,IntPtr.Zero);
+                    }
+                    discovered.Clear();over=preview=Rectangle.Empty;last=new Point(-1,-1);
                     Thread.Sleep(100);continue;
                 }
                 Rectangle win=GetWindowScreenRect(h);
@@ -401,35 +468,33 @@ partial class Arc : Form
                 int right=side!=null&&side.Valid?side.SidebarClip.Right:cachedLayout.SidebarZone.Right;
                 int floor=side!=null&&side.Valid?side.SidebarClip.Bottom:win.Bottom-64;
                 float scale=GetWindowDpiScale(h);
-                bool quota=right>win.Left+120 && mouse.Y>=floor && mouse.Y<win.Bottom &&
-                    mouse.X>right-112*scale && mouse.X<right-41*scale;
-                if(!quota)quotaSince=0;else if(quotaSince==0)quotaSince=now;
-                if(IsSidebarScrollTrackingActive()){Thread.Sleep(42);continue;}
-                if(mouse!=last){ hold=now+180;last=mouse;}
-                bool alert=quota||now<hold||now<Interlocked.Read(ref inputPulseUntil);
-                if(now>=nextSearch && (quota || discovered.Count>0 || now<Interlocked.Read(ref inputPulseUntil))) {
-                    nextSearch=now+(quota?240:420);
+                bool sidebar=right>win.Left+120&&mouse.X<right&&win.Contains(mouse);
+                bool account=sidebar&&mouse.Y>=floor&&mouse.X>right-180*scale;
+                bool input=now<Interlocked.Read(ref inputPulseUntil);
+                bool scroll=IsSidebarScrollTrackingActive();
+                if(mouse!=last){hold=now+115;last=mouse;nextProbe=0;}
+                bool alert=account||now<hold||input;
+                if(!scroll&&now>=nextSearch && (account || discovered.Count>0 || input || (sidebar&&now>=hold))) {
+                    nextSearch=now+(account?180:420);
                     var root=AutomationElement.FromHandle(h);
                     var hits=root.FindAll(TreeScope.Descendants,query);
                     discovered.Clear();
                     foreach(AutomationElement el in hits){
                         if(el.Current.IsOffscreen)continue;
-                        var kind=el.Current.ControlType;
-                        var b=FlyoutBox(el,win,kind!=ControlType.ToolTip&&kind!=ControlType.Menu);
-                        AddCut(discovered,b,win);
+                        AddCut(discovered,FlyoutBox(el,win),win);
                     }
                 }
-                if(win.Contains(mouse) && (quota||now<Interlocked.Read(ref inputPulseUntil)||!over.IsEmpty)){
-                    var e=AutomationElement.FromPoint(new System.Windows.Point(mouse.X,mouse.Y));
-                    over=FlyoutBox(e,win,false);
+                if(!scroll&&(account||input||!over.IsEmpty||preview.Contains(mouse))){
+                    over=PopupAt(h,win,mouse);
                 } else over=Rectangle.Empty;
-                var cuts=new List<Rectangle>(discovered);
-                AddCut(cuts,over,win);
-                if(quota && now-quotaSince>85 && discovered.Count==0){
-                    // Radix mounts the bubble a frame before its content is in the UIA tree.
-                    int ww=(int)(342*scale),hh=(int)(210*scale);
-                    AddCut(cuts,new Rectangle(right-(int)(79*scale)-ww/2,floor-hh+9,ww,hh),win);
+                // Preview cards open beside the thread, away from the pointer.
+                if(!sidebar||account||scroll||now<hold)preview=Rectangle.Empty;
+                else if(now>=nextProbe){
+                    nextProbe=now+125;
+                    preview=PopupAt(h,win,new Point(right+(int)(24*scale),mouse.Y));
                 }
+                cuts.Clear();cuts.AddRange(discovered);
+                AddCut(cuts,over,win);AddCut(cuts,preview,win);
                 if(!SameCuts(cutouts,cuts)){
                     cutouts=cuts.Count>0?cuts.ToArray():noCuts;uiWake.Set();
                     if(mainHwnd!=IntPtr.Zero) PostMessage(mainHwnd,WM_ARC_MASK,IntPtr.Zero,IntPtr.Zero);

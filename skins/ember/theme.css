@@ -1,0 +1,42 @@
+/* No host z-index overrides. Every decorative surface stays inside its own component. */
+[data-jh-slot] { pointer-events:none !important; user-select:none !important; -webkit-app-region:no-drag; }
+[data-jh-static] { position:relative; }
+[data-jh-owner] { isolation:isolate; }
+[data-jh-slot] { display:block; position:absolute; inset:0; z-index:-1; box-sizing:border-box; border-radius:inherit; }
+[data-jh-owner=editor] > [data-jh-slot] {
+  background:linear-gradient(119deg,#08060610,#85787314 36%,#19090b0f 67%,#0a04040d);
+  box-shadow:inset 0 0 0 1px #78443b80,0 0 1px 1px #1a080aca;
+}
+[data-jh-slot] > * {position:absolute; display:block; inset:0; border-radius:inherit; pointer-events:none !important}
+[data-jh-texture] {background:var(--jh-oxide) center / cover; opacity:var(--jh-glass,.36);
+  mask-image:radial-gradient(ellipse 76% 93% at 50% 50%,transparent 44%,#0009 78%,black);}
+[data-jh-ring]{overflow:hidden; padding:1.5px; mask:linear-gradient(black,black) content-box,linear-gradient(black,black);mask-composite:exclude}
+[data-jh-ring]::before {content:"";position:absolute;top:50%;left:50%;width:150%;aspect-ratio:1;
+ background:conic-gradient(transparent 0 12%,#380508 26%,var(--jh-blood,#8b0d1c) 30%,transparent 32% 68%,#4a0710 80%,#9f1926 81%,transparent 84%);
+ animation:jh-orbit 7s linear infinite;transform-origin:center}
+@keyframes jh-orbit{to{transform:translate(-50%,-50%) rotate(1turn)}from{transform:translate(-50%,-50%) rotate(0turn)}}
+[data-jh-slot] > [data-jh-fire]{top:auto;bottom:100%;left:auto;right:3%;width:64%;height:var(--jh-height,34px);max-width:960px;border-radius:0;}
+[data-jh-owner=account] > [data-jh-slot] > [data-jh-fire]{height:29px;width:78%;}
+[data-jh-slot] > [data-jh-bolt] {width:100%;height:100%;}
+[data-jh-slot] > [data-jh-dust] {background-image:radial-gradient(#c4aba48c .55px,transparent .9px),radial-gradient(#897a70 .6px,transparent 1px);
+  background-position:3px 5px,8px 11px;background-size:17px 23px,31px 37px;opacity:0;mask-image:linear-gradient(145deg,#000,transparent 43%,#0008)}
+[data-jh-owner=row] > [data-jh-slot] {inset:1px; border-radius:8px;
+  border:1px solid rgba(129,73,68,var(--jh-weight,.15));
+  box-shadow:inset 0 1px #c3968e0a,inset 2px 0 rgba(94,25,33,var(--jh-weight,.15))}
+[data-jh-owner=row][data-jh-live] > [data-jh-slot] {border-color:#721c29c4; overflow:hidden;}
+[data-jh-owner=row][data-jh-live] > [data-jh-slot]::after,
+[data-jh-owner=header] > [data-jh-slot]::before,
+[data-jh-owner=header] > [data-jh-slot]::after {content:"";position:absolute;left:0;right:0;bottom:0;height:2px;
+ background:linear-gradient(90deg,transparent 5%,#91463855 32%,#ae2835 48%,#410509 54%,transparent 85%) 100% / 46% 100% no-repeat,
+ repeating-linear-gradient(90deg,#5027265e 0 2px,#8d71683a 2px 3px,#28090c3a 3px 9px);
+ animation:jh-chrome 4s linear infinite;}
+[data-jh-owner=header] > [data-jh-slot]::before{top:0;bottom:auto;animation-delay:-1.6s;animation-direction:reverse}
+@keyframes jh-chrome {from{background-position:-90% 0,0 0}to{background-position:190% 0,0 0}}
+/* A scroll-attached CSS background is painted underneath all message descendants. */
+[data-jh-paper] {background-image:var(--jh-rays,none),var(--jh-art,none) !important;
+ background-position:center,center !important;background-size:var(--jh-diameter,330px) var(--jh-diameter,330px) !important;
+ background-repeat:no-repeat !important;background-attachment:scroll !important;}
+[data-jh-paper][data-jh-open]{--jh-rays:radial-gradient(closest-side,#81091b13,transparent 93%);}
+[data-jh-paused] [data-jh-slot]::before,[data-jh-paused] [data-jh-slot]::after,
+[data-jh-paused] [data-jh-ring]::before{animation-play-state:paused}
+@media (prefers-reduced-motion:reduce){[data-jh-slot]::before,[data-jh-slot]::after,[data-jh-ring]::before{animation:none !important}}

@@ -111,6 +111,7 @@ partial class Arc
             RoundRobinCursor = 0;
             TickCounter = 0;
             HasValidAnchors = false;
+            Toggles=new Rectangle[0];ToggleShift=0;ScanAt=0;
         }
 
         public void ReplaceFromScan(
@@ -353,6 +354,12 @@ partial class Arc
             return true;
         }
 
+        // A section heading, including an inactive project, can never own a thread frame.
+        static bool CrossesHeading(Rectangle box,Rectangle[] toggles){
+            int center=box.Top+box.Height/2;
+            foreach(var t in toggles)if(center>=t.Top&&center<t.Bottom&&t.Left<box.Right&&t.Right>box.Left)return true;
+            return false;
+        }
         public SidebarSnapshot BuildSnapshot(long version, long stampMs)
         {
             var snap = new SidebarSnapshot
@@ -390,6 +397,7 @@ partial class Arc
             {
                 var tr = ThreadRows[i];
                 if (!tr.Alive || !IsRowIntersectingClip(tr.LiveBox, ViewportClip, DpiScale, false)) continue;
+                if(CrossesHeading(tr.LiveBox,snap.Toggles))continue;
                 tr.Recency=RecentStrength(visibleRank++);
                 if(tr.Recency<=0&&!tr.Working&&!tr.Current)continue;
                 snap.Rows.Add(new Row

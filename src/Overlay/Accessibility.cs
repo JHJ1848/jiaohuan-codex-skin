@@ -84,6 +84,7 @@ partial class Arc
 
     static readonly AutomationPropertyChangedEventHandler scrollChangedHandler = delegate(object sender, AutomationPropertyChangedEventArgs e)
     {
+        if(e.Property==ScrollPattern.VerticalViewSizeProperty)RebindRail();
         NotifySidebarScrollActivity(false);
     };
 
@@ -173,7 +174,7 @@ partial class Arc
         try
         {
             Automation.AddAutomationPropertyChangedEventHandler(
-                scrollEl, TreeScope.Element, scrollChangedHandler, ScrollPattern.VerticalScrollPercentProperty);
+                scrollEl, TreeScope.Element, scrollChangedHandler, ScrollPattern.VerticalScrollPercentProperty,ScrollPattern.VerticalViewSizeProperty);
             cachedSidebarScroll = scrollEl;
         }
         catch { cachedSidebarScroll = null; }
@@ -245,6 +246,26 @@ partial class Arc
         return res;
     }
 
+    // A docked thread also has its own ProseMirror and thread-scroll-container.
+    // Accept only a body beneath the primary shell frame. Never infer identity from focus.
+    static int ShellKind(string c){
+        if(c.Contains("floating-chat-dock-")||c.Contains("thread-tab-controls")||c.Contains("app-shell-panel-background"))return -1;
+        if(c.Contains("@container/app-shell-main-content")||c.Contains("--app-shell-main-toolbar-height:"))return 1;
+        return 0;
+    }
+    static bool MainComposer(AutomationElement body,out AutomationElement viewport){
+        viewport=null;
+        for(int n=0;n<25 && body!=null;n++,body=TreeWalker.RawViewWalker.GetParent(body)){
+            string c=body.Current.ClassName??"";
+            int kind=ShellKind(c);if(kind<0)return false;
+            if(c.Contains("thread-scroll-container"))viewport=body;
+            if(kind>0){
+                if(viewport==null)viewport=body;
+                return true;
+            }
+        }
+        return false;
+    }
     static Rectangle LocateComposer(IntPtr hwnd, AutomationElement root, Rectangle winRect)
     {
         // Fast path: reuse cached composer container if still valid
@@ -252,7 +273,10 @@ partial class Arc
         {
             try
             {
-                var r = Box(cachedComposer.Current.BoundingRectangle);
+                var current=cachedComposer;
+                var r=Box(current.Current.BoundingRectangle);
+                var view=ReadBox(threadPane);
+                if(view.IsEmpty || !view.Contains(r) || current.Current.IsOffscreen) r=Rectangle.Empty;
                 if (!r.IsEmpty && r.Width > 230 && r.Width < 6000 && r.Height > 50 && r.Height < 1600 && winRect.Contains(r))
                 {
                     return r;
@@ -261,6 +285,7 @@ partial class Arc
             catch { cachedComposer = null; }
         }
 
+        cachedComposer=null;threadPane=null;effortButton=null;
         var edits = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
         foreach (AutomationElement edit in edits)
         {
@@ -273,11 +298,15 @@ partial class Arc
                     e = TreeWalker.RawViewWalker.GetParent(e);
                     if (e == null) break;
                     if (!e.Current.ClassName.Contains("ComposerLayoutBody")) continue;
-                    SubscribeEdit(edit);
+                    AutomationElement viewport;
+                    if(!MainComposer(e,out viewport))break;
                     var r = Box(e.Current.BoundingRectangle);
                     if (r.Width > 230 && r.Width < 6000 && r.Height > 50 && r.Height < 1600 && winRect.Contains(r))
                     {
-                        threadPane=FindThreadPane(e);
+                        var paneRect=ReadBox(viewport);
+                        if(!paneRect.Contains(r))break;
+                        SubscribeEdit(edit);
+                        threadPane=viewport;
                         cachedUiaHwnd=hwnd;
                         cachedComposer=e;
                         PulseGeometry(800);
@@ -544,13 +573,21 @@ partial class Arc
 
 
     void MouseSignal(IntPtr token){
-        if(!targetInForeground)return;
+        // The system can route wheel input to a visible inactive window. A recorder
+        // or the settings drawer may have focus. Only respond over our actual rail.
+        bool passive=!targetInForeground;
+        if(passive&&!TrackableRail(activeTargetHwnd))return;
         uint length=MouseRecordBytes;MouseData m;
         if(GetRawInputData(token,0x10000003,out m,ref length,(uint)(8+IntPtr.Size*2))==0xffffffff || m.Type!=0)return;
         int flags=m.Buttons;
         if((flags&0xc03)==0&&!sideDragging)return;
         Point p=Cursor.Position;
         var sb=cachedLayout.SidebarZone;
+        if(passive){
+            if((flags&0xc00)!=0&&sb.Contains(p)&&GetAncestor(WindowFromPoint(p),2)==activeTargetHwnd)
+                NotifySidebarScrollActivity(false);
+            return;
+        }
         if((flags&0xc03)!=0)Interlocked.Exchange(ref lastUseMs,Clock.ElapsedMilliseconds);
         if((flags&0xc00)!=0){
             if(sb.Contains(p))NotifySidebarScrollActivity(false);
@@ -572,7 +609,7 @@ partial class Arc
         }
     }
     static long paperScrollUntil;
-    const int RecentPlateCount = 8;
+    static int RecentPlateCount { get { return Fx.Side.Count; } }
     static float RecentStrength(int rank)
     {
         return rank >= RecentPlateCount ? 0f : 1f - .56f * rank / (RecentPlateCount - 1);
@@ -602,7 +639,7 @@ partial class Arc
         string activeTitle,
         long startLayoutEpoch,
         bool isScopedContainerScan,
-        bool preserveOnEmpty,long scanAt)
+        bool preserveOnEmpty,long scanAt,long scannedVersion,RailBasis scanOrigin)
     {
         var threadRaw = new List<Tuple<AutomationElement, Rectangle, string>>();
         var folderRaw = new List<Tuple<AutomationElement, Rectangle, string>>();
@@ -834,11 +871,8 @@ partial class Arc
             int c=y.When.CompareTo(x.When);
             return c==0 ? x.LiveBox.Top.CompareTo(y.LiveBox.Top) : c;
         });
-        var near=clip; near.Inflate(0,Math.Max(2*clip.Height,(int)(640*scale)));
-        trackedThreads.RemoveAll(delegate(TrackedSidebarItem r) {
-            return !r.Working&&!r.Current&&!near.IntersectsWith(r.LiveBox);
-        });
-
+        // A fast thumb drag can cross several viewports before the next scan.
+        // Keep already-discovered row geometry; BuildSnapshot clips before ranking.
         // Build evenly spaced AnchorPool (up to 10 real visible thread rows, including non-heat rows)
         allVisibleThreads.Sort(delegate(TrackedSidebarItem a, TrackedSidebarItem b)
         {
@@ -877,16 +911,28 @@ partial class Arc
         cachedSideTitle = selectedTitle.Length>0?selectedTitle:(activeTitle??"");
 
         var measured=PrepareBasis(cachedSidebarContainer,clip,startLayoutEpoch);
+        // Avoid combining pre-scroll row coordinates with post-scroll range metrics.
+        if(scanOrigin!=null&&measured!=null&&(Math.Abs(scanOrigin.Span-measured.Span)>2||
+           Math.Abs(scanOrigin.Offset-measured.Offset)>2)){
+            RebindRail();
+            return null;
+        }
         lock(sideUiaLock){
             if(startLayoutEpoch!=Interlocked.Read(ref layoutEpoch))return null;
-            if(basis!=null && basis.Area==clip && basis.Epoch==startLayoutEpoch &&
-                IsSidebarScrollTrackingActive())return null;
+            // An asynchronous full scan must not replace a newer scroll position.
             if(scanAt<Interlocked.Read(ref foldReadyAt))return null;
+            bool repairing=Interlocked.Read(ref repairRail)!=0;
+            if(sideEngine.LayoutEpoch==startLayoutEpoch&&sideEngine.ViewportClip==clip){
+                if(scannedVersion!=Interlocked.Read(ref sideTrackVersion))return null;
+                if(!repairing&&IsSidebarScrollTrackingActive()&&basis!=null)return null;
+            }
             sideEngine.ScanAt=scanAt;sideEngine.Toggles=toggleBoxes.ToArray();sideEngine.ToggleShift=0;
             basis=measured;
-        sideEngine.ReplaceFromScan(trackedThreads, trackedFolders, anchorPool, trackedNavs, clip, zone, winRect, startLayoutEpoch, scale);
-        long ver = Interlocked.Increment(ref sideTrackVersion);
-        return sideEngine.BuildSnapshot(ver, Clock.ElapsedMilliseconds);
+            sideEngine.ReplaceFromScan(trackedThreads, trackedFolders, anchorPool, trackedNavs, clip, zone, winRect, startLayoutEpoch, scale);
+            Interlocked.Exchange(ref repairRail,0);
+            if(!isScopedContainerScan&&cachedSidebarContainer!=null)RebindRail();
+            long ver = Interlocked.Increment(ref sideTrackVersion);
+            return sideEngine.BuildSnapshot(ver, Clock.ElapsedMilliseconds);
         }
     }
 
@@ -1004,6 +1050,7 @@ partial class Arc
         AutomationElementCollection rootButtons = null;
 
         var transcript=ReadBox(threadPane);
+        if(!transcript.Contains(editor)){sc.EditorRect=Rectangle.Empty;return sc;}
         int titleMin=transcript.IsEmpty?editor.Left-(int)(44*scale):transcript.Left-3;
         int titleMax=transcript.IsEmpty?client.Right:transcript.Right+3;
         int titleBottom=transcript.IsEmpty?client.Top+(int)(125*scale):transcript.Top+3;
@@ -1120,7 +1167,7 @@ partial class Arc
         }
 
         // Compute chat panel rect & top chrome geometry before sidebar clip refinement
-        Rectangle sbBox;
+        Rectangle sbBox=Rectangle.Empty;
         {
             if (cachedSidebarContainer != null && IsCachedSidebarContainerValid(cachedSidebarContainer, client, editor, scale, out sbBox))
             {
@@ -1141,6 +1188,7 @@ partial class Arc
             sc.ChatPanelRect = Rectangle.FromLTRB(panelLeft, panelTop, client.Right, client.Bottom);
         }
 
+        if(!transcript.IsEmpty && transcript.Contains(editor))ApplyMainPanel(sc,transcript);
         // Sidebar zone for lightweight mouse wheel hit-testing
         if (hasSidebarSpace)
         {
@@ -1152,7 +1200,9 @@ partial class Arc
         {
             SidebarSnapshot sideSnap = null;
             long scanAt=Clock.ElapsedMilliseconds;
+            long scannedVersion=Interlocked.Read(ref sideTrackVersion);
             var scope=cachedSidebarContainer;
+            var scanOrigin=scope==null?null:PrepareBasis(scope,sbBox,startLayoutEpoch);
             {
                 AutomationElementCollection sideButtons = null;
                 bool isScoped = false;
@@ -1195,7 +1245,7 @@ partial class Arc
                         sc.Title,
                         startLayoutEpoch,
                         isScoped,
-                        false,scanAt);
+                        false,scanAt,scannedVersion,scanOrigin);
                 }
             }
 

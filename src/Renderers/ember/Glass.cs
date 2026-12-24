@@ -67,6 +67,37 @@ partial class Arc
     }
 
 
+    static void SidePulse(Graphics g,Rectangle b,float scale,double t,int seed){
+        var part=Fx.Side;
+        float u=(float)((t*.48*part.Speed+(seed&255)/256.0)%1);
+        float pulse=(.5f+.5f*S(u*2*Math.PI));
+        float intensity=part.Bright*(.26f+.74f*pulse*pulse);
+        int red=FxRgb(0x931523,part);
+        float s=scale*part.Size;
+        if(part.Style==0){
+            float span=b.Width*.26f;
+            float x=b.Left+u*(b.Width+span*2)-span;
+            var keep=g.Save();
+            g.SetClip(b,CombineMode.Intersect);
+            Bloom(g,x,b.Bottom-2,span,5*s,red,(int)(115*part.Glow*part.Bright));
+            Bloom(g,x,b.Bottom-2,span*.57f,1.4f*s,FxRgb(0xc74137,part),(int)(190*part.Bright));
+            g.Restore(keep);return;
+        }
+        bool inner=part.Style==1;
+        var save=g.Save();
+        using(var path=Rim(b.X+1,b.Y+1,b.Width-2,b.Height-2,Math.Min(b.Height*.26f,7*scale))){
+            if(inner)g.SetClip(path,CombineMode.Intersect);
+            else g.SetClip(path,CombineMode.Exclude);
+            using(var pen=new Pen(Color.Empty)){
+                for(int k=4;k>=1;k--){
+                    pen.Width=(inner?4f:2.3f)*k*s;
+                    pen.Color=C((int)(intensity*part.Glow*(54-9*k)),red);g.DrawPath(pen,path);
+                }
+                pen.Width=Math.Max(1,2*s);pen.Color=C((int)(195*intensity),red);g.DrawPath(pen,path);
+            }
+        }
+        g.Restore(save);
+    }
     static void DrawLiveRows(Graphics g, List<Row> rows, Rectangle clip, bool busy, double t, float scale)
     {
         if (rows == null || rows.Count == 0) return;
@@ -98,8 +129,11 @@ partial class Arc
                 bool run = row.Current ? busy : row.Working;
                 if (!run && !row.Current && row.Recency <= 0) continue;
                 PaintEdge(g,segPen,b,scale,row,run);
-                if (run && SidebarMotionEnabled())
-                    DrawSidebarFork(g, b, scale, t, row.Key == null ? (int)row.When : row.Key.GetHashCode());
+                if (run && SidebarMotionEnabled()){
+                    int seed=row.Key==null?(int)row.When:row.Key.GetHashCode();
+                    SidePulse(g,b,scale,t,seed);
+                    if(Fx.Bolt.On)DrawSidebarFork(g,b,scale,t*Fx.Side.Speed,seed);
+                }
             }
         }
 
@@ -340,6 +374,7 @@ partial class Arc
         float power=Math.Min(1,strike+echo*(.18f+.58f*EmberHash2(seed,91)));
         if(power<.018f)return;
 
+        power*=Math.Min(1,Fx.Side.Bright*Fx.Bolt.Bright);
         float depth=Math.Min(b.Height*.215f,7.65f*s);
         float left=b.Left+11*s,right=b.Right-53*s;
         if(right-left<36)return;
@@ -504,9 +539,21 @@ partial class Arc
             gritMaxAlpha = (int)(40f * fade);
         }
 
+        var style=Fx.Side;
+        coreScale*=style.Size;
+        rimBaseRgb=FxRgb(rimBaseRgb,style);
+        edgeRgb=FxRgb(edgeRgb,style);
+        filamentRgb=FxRgb(filamentRgb,style);
+        specRgb=FxRgb(specRgb,style);
+        bounceRgb=FxRgb(bounceRgb,style);
+        rimLeftAlpha=(int)(rimLeftAlpha*style.Bright);
+        rimRightAlpha=(int)(rimRightAlpha*style.Bright);
+        edgeCoreAlpha=(int)(edgeCoreAlpha*style.Bright);
+        edgeBodyAlpha=(int)(edgeBodyAlpha*style.Bright);
         // Premultiplied overlay: low tint keeps the underlying text and shortcuts readable.
         int tint = run ? 31 : current ? (int)(16+11*heat) : (int)Math.Round(31f * heat);
-        int color = run ? 0xfa2623 : 0xea9089;
+        int color=FxRgb(run?0xfa2623:0xea9089,style);
+        tint=(int)(tint*style.Bright);
         using (var plate = Rim(x, y, w, h, r))
         using (var wash = new LinearGradientBrush(new PointF(x, y), new PointF(x+w, y),
             C(tint, color), C((int)(tint*.67f), color)))
@@ -728,6 +775,7 @@ partial class Arc
         static Bitmap source;
         static bool loadAttempted;
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.Synchronized)]
         public static bool EnsureLoaded()
         {
             if (loadAttempted) return source != null;
@@ -788,6 +836,7 @@ partial class Arc
             return new Rectangle(cropX, cropY, cropW, cropH);
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.Synchronized)]
         public static Bitmap CreateAspectCroppedSample(int targetW, int targetH)
         {
             if (!EnsureLoaded() || source == null || targetW < 4 || targetH < 4) return null;
@@ -803,6 +852,7 @@ partial class Arc
             return dst;
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.Synchronized)]
         public static void Dispose()
         {
             if (source != null) { source.Dispose(); source = null; }

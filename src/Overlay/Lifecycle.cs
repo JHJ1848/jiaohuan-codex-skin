@@ -26,6 +26,8 @@ partial class Arc
         if (Skin.LocalArt) ThreadPool.QueueUserWorkItem(delegate {LoadIris();});
         Interlocked.Exchange(ref lastUseMs,Clock.ElapsedMilliseconds);
         BuildTray();
+        try{ ApplyFx(LoadFx(EffectsFile)); }
+        catch{ tray.ShowBalloonTip(4000,"特效设置","设置文件读取失败，已保留文件并使用默认值。",ToolTipIcon.Warning); }
         quickMenu=new PhraseMenu(this);
         InstallHooks();
 
@@ -41,6 +43,8 @@ partial class Arc
     void BuildTray()
     {
         var menu = new ContextMenuStrip();
+        menu.Items.Add("特效设置",null,delegate{ ShowSettings(); });
+        menu.Items.Add(new ToolStripSeparator());
 
         miPlateToggle = new ToolStripMenuItem("输入框烟玻璃", null, delegate
         {
@@ -62,7 +66,7 @@ partial class Arc
             uiWake.Set();
         });
 
-        miTopChromeToggle = new ToolStripMenuItem("标题栏暗红电弧", null, delegate
+        miTopChromeToggle = new ToolStripMenuItem("顶部双线流光", null, delegate
         {
             topChromeEnabled = !topChromeEnabled;
             if (!topChromeEnabled) topPane.HideSafe();
@@ -78,8 +82,8 @@ partial class Arc
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(miOxideToggle);
         menu.Items.Add(miTopChromeToggle);
-        var eyeButton=new ToolStripMenuItem("写轮眼底纹 · 10%"){Checked=true,CheckOnClick=true};
-        eyeButton.CheckedChanged+=delegate{ irisEnabled=eyeButton.Checked; if(!irisEnabled){paperGoal=null;paperReady=null;irisPane.HideSafe();}uiWake.Set(); };
+        var eyeButton=eyeItem=new ToolStripMenuItem("会话背景"){Checked=true,CheckOnClick=true};
+        eyeButton.Click+=delegate{ irisEnabled=eyeButton.Checked;SyncTrayChecks(); if(!irisEnabled){paperGoal=null;paperReady=null;irisPane.HideSafe();}uiWake.Set(); };
         if (Skin.LocalArt) menu.Items.Add(eyeButton);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出" + Skin.Name, null, delegate { Application.Exit(); });
@@ -110,7 +114,7 @@ partial class Arc
         uiWake.Set();
     }
 
-    void SyncTrayChecks()
+    void SyncTrayChecks(bool fromTray=true)
     {
         if (miPlateToggle == null) return;
         miPlateToggle.Checked = composerGlassEnabled && composerPlatePercent > 0;
@@ -120,6 +124,14 @@ partial class Arc
         miPlate65.Checked = composerGlassEnabled && composerPlatePercent == 65;
         miOxideToggle.Checked = composerOxideEnabled;
         miTopChromeToggle.Checked = topChromeEnabled;
+        if(!fromTray)return;
+        var cfg=Fx.Copy();
+        cfg.Top.On=topChromeEnabled;
+        if(Skin.LocalArt)cfg.Eye.On=irisEnabled;
+        cfg.Glass.On=composerGlassEnabled||composerOxideEnabled;
+        cfg.Glass.Bright=composerGlassEnabled?composerPlatePercent*.01f:0;
+        cfg.Glass.Glow=composerOxideEnabled?(cfg.Glass.Glow>0?cfg.Glass.Glow:1):0;
+        Fx=cfg;
     }
 
     // ===================== Lightweight Foreground-Only Event Hooks (Zero Keyboard Hook, Zero Input Logging) =====================
@@ -355,7 +367,7 @@ partial class Arc
         try { sidePane.Dispose(); } catch { }
         try { topPane.Dispose(); } catch { }
         try { quickSurf.Dispose();composerSurface.Dispose(); } catch { }
-        try { composerFire.Dispose();accountFire.Dispose();
+        try { if(InkAtlas!=null)InkAtlas.Dispose();composerFire.Dispose();accountFire.Dispose();
             if(railTiles!=null)foreach(var item in railTiles)if(item!=null && item.Image!=null)item.Image.Dispose();
         } catch { }
         try { ComposerOxideTexture.Dispose(); } catch { }

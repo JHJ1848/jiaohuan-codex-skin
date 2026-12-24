@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [ValidatePattern('^[a-z][a-z0-9-]{0,39}$')][string]$Skin = 'ember',
     [switch]$List,
@@ -39,19 +39,18 @@ if ($LocalArt) {
 }
 Copy-Item -LiteralPath "$assets\oxide.png" -Destination "$out\oxide.png" -Force
 Copy-Item -LiteralPath "$assets\theme.txt" -Destination "$out\theme.txt" -Force
-$compressed = [IO.File]::OpenRead("$assets\flame.bin.gz")
-try {
-    $gzip = [IO.Compression.GZipStream]::new($compressed,[IO.Compression.CompressionMode]::Decompress)
-    try {
-        $raw = [IO.File]::Create("$out\flame.bin")
-        try { $gzip.CopyTo($raw) } finally { $raw.Dispose() }
-    } finally { $gzip.Dispose() }
-} finally { $compressed.Dispose() }
+# Retain the original archive. Installed frames are independently seekable and byte-verified.
+$packer = Join-Path $build 'PackFrames.exe'
+& $csc /nologo /optimize+ "/out:$packer" "$PSScriptRoot\tools\PackFrames.cs"
+if ($LASTEXITCODE) { throw 'Frame packer compilation failed' }
+& $packer "$assets\flame.bin.gz" "$build\flame.next"
+if ($LASTEXITCODE) { throw 'Flame frame round trip failed' }
+Move-Item -LiteralPath "$build\flame.next" -Destination "$out\flame.bin" -Force
 $config = Join-Path $build 'Skin.g.cs'
 $runtime = ($files | ForEach-Object {'"' + $_ + '"'}) -join ', '
 @"
-[assembly: System.Reflection.AssemblyVersion("0.0.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.0.1.0")]
+[assembly: System.Reflection.AssemblyVersion("0.0.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.0.2.0")]
 internal static class Skin {
     public const string Name = "$($spec.name)";
     public const int Accent = unchecked((int)0xFF$($spec.accent.Substring(1)));

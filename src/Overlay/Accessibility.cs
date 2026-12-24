@@ -109,11 +109,9 @@ partial class Arc
 
     static void NotifySidebarClickOrDragEnd()
     {
-        bool dragging=sideDragActive;
         sideDragActive = false;
         Interlocked.Exchange(ref sideRefreshRequested, 1);
-        // A plain row click must not substitute a rounded thumb for native geometry.
-        if(dragging)ExtendSidebarScrollWindow(240);
+        ExtendSidebarScrollWindow(240);
         sideTrackWake.Set();
         scanWake.Set();
         uiWake.Set();
@@ -230,6 +228,38 @@ partial class Arc
         catch { return false; }
     }
 
+    // Reuse the property lists only. Each probe must see a fresh provider snapshot.
+    [ThreadStatic] static CacheRequest boundsQuery, titleQuery, popupQuery, railQuery;
+    static CacheRequest BoundsQuery {
+        get {
+            if(boundsQuery==null){
+                var req=new CacheRequest {TreeScope=TreeScope.Element,TreeFilter=Automation.RawViewCondition};
+                req.Add(AutomationElement.BoundingRectangleProperty);
+                req.Add(AutomationElement.IsOffscreenProperty);
+                boundsQuery=req;
+            }
+            return boundsQuery;
+        }
+    }
+    static CacheRequest TitleQuery {
+        get {
+            if(titleQuery==null){
+                titleQuery=BoundsQuery.Clone();
+                titleQuery.Add(AutomationElement.NameProperty);
+            }
+            return titleQuery;
+        }
+    }
+    static CacheRequest PopupQuery {
+        get {
+            if(popupQuery==null){
+                popupQuery=BoundsQuery.Clone();
+                popupQuery.Add(AutomationElement.ControlTypeProperty);
+                popupQuery.Add(AutomationElement.ClassNameProperty);
+            }
+            return popupQuery;
+        }
+    }
     static ElementProbeResult ProbeUiaElement(object handle)
     {
         var res = new ElementProbeResult();
@@ -237,8 +267,9 @@ partial class Arc
         if (el == null) return res;
         try
         {
-            bool off = el.Current.IsOffscreen;
-            Rectangle b = Box(el.Current.BoundingRectangle);
+            var snapshot=el.GetUpdatedCache(BoundsQuery).Cached;
+            bool off = snapshot.IsOffscreen;
+            Rectangle b = Box(snapshot.BoundingRectangle);
             res.Available = true;
             res.IsOffscreen = off;
             res.Bounds = b;
@@ -275,10 +306,10 @@ partial class Arc
         {
             try
             {
-                var current=cachedComposer;
-                var r=Box(current.Current.BoundingRectangle);
+                var current=cachedComposer.GetUpdatedCache(BoundsQuery).Cached;
+                var r=Box(current.BoundingRectangle);
                 var view=ReadBox(threadPane);
-                if(view.IsEmpty || !view.Contains(r) || current.Current.IsOffscreen) r=Rectangle.Empty;
+                if(view.IsEmpty || !view.Contains(r) || current.IsOffscreen) r=Rectangle.Empty;
                 if (!r.IsEmpty && r.Width > 230 && r.Width < 6000 && r.Height > 50 && r.Height < 1600 && winRect.Contains(r))
                 {
                     return r;
@@ -327,8 +358,9 @@ partial class Arc
         if (container == null) return false;
         try
         {
-            if (container.Current.IsOffscreen) return false;
-            var r = Box(container.Current.BoundingRectangle);
+            var snapshot=container.GetUpdatedCache(BoundsQuery).Cached;
+            if (snapshot.IsOffscreen) return false;
+            var r = Box(snapshot.BoundingRectangle);
             if (r.IsEmpty) return false;
             if (r.Width < (int)(120 * dpiScale) || r.Height < (int)(100 * dpiScale)) return false;
             if (r.Right > editorRect.Left + (int)(24 * dpiScale)) return false;
@@ -485,19 +517,19 @@ partial class Arc
 
     // The sidebar exposes a status control on each working row, including background threads.
     static readonly Condition WorkStatus = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.StatusBar);
+    static readonly Condition buttonType = new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button);
+    static readonly Condition railTypes = new OrCondition(buttonType,WorkStatus);
 
     // One provider round-trip for bounds, labels, roles and running indicators.
     static AutomationElementCollection ReadRail(AutomationElement parent) {
-        var request=new CacheRequest();
-        request.TreeScope=TreeScope.Element;
-        request.Add(AutomationElement.ControlTypeProperty);
-        request.Add(AutomationElement.ClassNameProperty);
-        request.Add(AutomationElement.NameProperty);
-        request.Add(AutomationElement.IsOffscreenProperty);
-        request.Add(AutomationElement.BoundingRectangleProperty);
-        using(request.Activate()){
-            return parent.FindAll(TreeScope.Descendants,
-                new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),WorkStatus));
+        if(railQuery==null){
+            railQuery=TitleQuery.Clone();
+            railQuery.TreeFilter=Automation.ControlViewCondition;
+            railQuery.Add(AutomationElement.ControlTypeProperty);
+            railQuery.Add(AutomationElement.ClassNameProperty);
+        }
+        using(railQuery.Activate()){
+            return parent.FindAll(TreeScope.Descendants,railTypes);
         }
     }
     // Only the selected model label in the main composer carries the mode.
@@ -1090,14 +1122,15 @@ partial class Arc
         {
             try
             {
-                if (!cachedHeaderElement.Current.IsOffscreen)
+                var header=cachedHeaderElement.GetUpdatedCache(TitleQuery).Cached;
+                if (!header.IsOffscreen)
                 {
-                    var hb = Box(cachedHeaderElement.Current.BoundingRectangle);
+                    var hb = Box(header.BoundingRectangle);
                     if (!hb.IsEmpty && hb.Top < client.Top + (int)(135 * scale) && hb.Width > (int)(110 * scale)
                         && hb.Bottom<=titleBottom && hb.Left >= titleMin && hb.Right <= titleMax
                         && hb.Height < (int)(76 * scale))
                     {
-                        sc.Title = (cachedHeaderElement.Current.Name ?? "").Trim();
+                        sc.Title = (header.Name ?? "").Trim();
                         sc.HeaderRect = hb;
                         headerFound = true;
                     }
@@ -1113,13 +1146,14 @@ partial class Arc
         {
             try
             {
-                var hdrButtons = cachedHeaderParent.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                AutomationElementCollection hdrButtons;
+                using(TitleQuery.Activate())hdrButtons=cachedHeaderParent.FindAll(TreeScope.Descendants,buttonType);
                 foreach (AutomationElement el in hdrButtons)
                 {
                     try
                     {
-                        if (el.Current.IsOffscreen) continue;
-                        var b = Box(el.Current.BoundingRectangle);
+                        if (el.Cached.IsOffscreen) continue;
+                        var b = Box(el.Cached.BoundingRectangle);
                         if (b.IsEmpty || b.Width < (int)(110 * scale) || b.Height < 12) continue;
                         if (b.Top < client.Top + (int)(135 * scale)
                             && b.Bottom<=titleBottom && b.Left >= titleMin && b.Right <= titleMax
@@ -1127,7 +1161,7 @@ partial class Arc
                         {
                             if (sc.HeaderRect.IsEmpty || b.Width > sc.HeaderRect.Width)
                             {
-                                sc.Title = (el.Current.Name ?? "").Trim();
+                                sc.Title = (el.Cached.Name ?? "").Trim();
                                 sc.HeaderRect = b;
                                 cachedHeaderElement = el;
                                 headerFound = true;

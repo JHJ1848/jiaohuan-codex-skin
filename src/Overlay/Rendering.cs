@@ -242,7 +242,6 @@ partial class Arc
         if(quickMenu!=null){if(bridging)quickMenu.Hide();else quickMenu.Sync(sc,h);}
         UpdateTrayState(sc);
         if(animationsPaused){
-            PaintRows(sc,side,t,false);
             PaintChromeAndInput(sc,side,t,false,false);
             ArrangePanes(h);ApplyMasks();
             return;
@@ -308,7 +307,12 @@ partial class Arc
     IntPtr lastGoodHost;
     void PaintRows(Scene sc,SidebarSnapshot side,double t,bool sideScrollActive)
     {
-        if(waitingForChat)return;
+        // Also covers queued scroll notifications and immediate folder clicks.
+        if(waitingForChat||animationsPaused)return;
+        if(railResumeAt!=0){
+            if(side==null||!side.Valid||side.ScanAt<railResumeAt)return;
+            railResumeAt=0;
+        }
         bool sideAllowed=side!=null&&side.Valid&&side.LayoutEpoch==sc.LayoutEpoch&&side.WinRect==sc.WinRect;
         if (!Fx.Side.On || !sideAllowed)
         {
@@ -318,7 +322,7 @@ partial class Arc
         {
             Point ptr = Cursor.Position;
             Rectangle hover = Rectangle.Empty;
-            if (!animationsPaused && targetInForeground && !side.SidebarClip.IsEmpty && side.SidebarClip.Contains(ptr))
+            if (targetInForeground && !side.SidebarClip.IsEmpty && side.SidebarClip.Contains(ptr))
             {
                 for (int i = 0; i < side.Nav.Count; i++)
                 {
@@ -332,7 +336,7 @@ partial class Arc
             bool sideDataChanged = (side.Version != lastSideVersion);
             bool animated=false;
             foreach(var row in side.Rows)if(!row.Folder && (row.Current?sc.Busy:row.Working)){animated=true;break;}
-            bool sideIntervalDue=!animationsPaused && animated && t-lastSideDrawSec>=((targetInForeground||drawer!=null)?.022:.064);
+            bool sideIntervalDue=animated && t-lastSideDrawSec>=((targetInForeground||drawer!=null)?.022:.064);
 
             if (sideDataChanged || hoverChanged || sideIntervalDue || sc.Busy!=lastPaintedBusy)
             {
@@ -465,7 +469,7 @@ partial class Arc
                         + " backgroundWork=" + (side == null ? 0 : side.Rows.FindAll(delegate(Row row){return !row.Current && row.Working;}).Count)
                         + " activeMark="+(side!=null && side.Rows.Exists(delegate(Row row){return row.Current;}))
                         + " header=" + sc.HeaderRect
-                        + " orbitFrames="+orbitPresents+" rayFrames="+rayPresents+" rayWorkerUs="+Interlocked.Read(ref rayWorkerUs)+" moon="+(paperGoal!=null&&paperGoal.Moon)+" halo="+(paperGoal!=null&&paperGoal.Rays)+" busy=" + sc.Busy+" idle="+sc.Idle+" scrollingChat="+(Clock.ElapsedMilliseconds<Interlocked.Read(ref paperScrollUntil))
+                        + HaloReport()+" orbitFrames="+orbitPresents+" rayFrames="+rayPresents+" rayWorkerUs="+Interlocked.Read(ref rayWorkerUs)+" moon="+(paperGoal!=null&&paperGoal.Moon)+" halo="+(paperGoal!=null&&paperGoal.Rays)+" busy=" + sc.Busy+" idle="+sc.Idle+" scrollingChat="+(Clock.ElapsedMilliseconds<Interlocked.Read(ref paperScrollUntil))
                         + " dust=" + dustTick + " effort=" + sc.Effort + " heat=" + WorkingHeat(sc,t).ToString("F2") + " plate=" + (composerGlassEnabled ? composerPlatePercent + "%" : "off")
                         + " oxide=" + (composerOxideEnabled && ComposerOxideTexture.EnsureLoaded()));
                 }

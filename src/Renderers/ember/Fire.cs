@@ -1089,9 +1089,10 @@ partial class Arc
         int kSec=SoftClampI((ring.Style==1?215:ring.Style==3?142:0)*k);
         int baseA=SoftClampI((ring.Style==4?96:11)*ring.Bright);
 
-        SoftRenderStrip(SoftCorners, sh1, sh2, kCore, kMid, kFog, kWine, kSec, baseA);
-        SoftRenderStrip(SoftHoriz,   sh1, sh2, kCore, kMid, kFog, kWine, kSec, baseA);
-        SoftRenderStrip(SoftVert,    sh1, sh2, kCore, kMid, kFog, kWine, kSec, baseA);
+        SoftPrepareFrame(sh1, sh2, kCore, kMid, kFog, kWine, kSec, baseA);
+        SoftRenderStrip(SoftCorners);
+        SoftRenderStrip(SoftHoriz);
+        SoftRenderStrip(SoftVert);
 
         int cwL = SoftCxL + SoftPadOut;
         int cwR = SoftCxR + SoftPadOut;
@@ -1359,17 +1360,14 @@ partial class Arc
         }
     }
 
-    static void SoftRenderStrip(SoftStrip s, int sh1, int sh2, int kCore, int kMid, int kFog, int kWine, int kSec, int baseA)
+    // Adjacent strip pixels share the same phase. Preserve each fixed-point rounding step.
+    struct SoftLevel { public int Fog, Mid, Wine, Core, Gain; }
+    [ThreadStatic] static SoftLevel[] softLevels;
+    [ThreadStatic] static int[] softTint;
+    static void SoftPrepareFrame(int sh1, int sh2, int kCore, int kMid, int kFog, int kWine, int kSec, int baseA)
     {
-        if (s == null || s.Count == 0) return;
-
-        int n = s.Count;
-        int[] dst = s.Dst;
-        int[] buf = s.Buf;
-        ushort[] ph = s.Phase;
-        byte[] wc = s.WC;
-        byte[] wm = s.WM;
-        byte[] wf = s.WF;
+        if(softLevels==null)softLevels=new SoftLevel[SoftLutN];
+        if(softTint==null)softTint=new int[256];
         byte[] p1c = SoftP1Core;
         byte[] p1m = SoftP1Mid;
         byte[] p1f = SoftP1Fog;
@@ -1382,31 +1380,53 @@ partial class Arc
 
         bool bolt=Fx.Bolt.On&&Clock.ElapsedMilliseconds-LastArcMs()<480;
         int topEnd=SoftLutN*SoftW/(2*(SoftW+SoftH));
-        for (int i = 0; i < n; i++)
+        for(int r=0;r<softTint.Length;r++)
+            softTint[r]=((r*tr/255)<<16)|((r*tg/255)<<8)|r*tb/255;
+        bool fire=Fx.Fire.On;
+        for (int p=0;p<SoftLutN;p++)
         {
-            int p = ph[i];
             int i1 = (p - sh1) & SoftLutMask;
             int i2 = (p - sh2) & SoftLutMask;
 
             int s2 = (p2[i2] * kSec) >> 8;
 
-            int f = (wf[i] * (((p1f[i1] * kFog) >> 8) + ((s2 * 185) >> 8))) >> 8;
-            int m = (wm[i] * (((p1m[i1] * kMid) >> 8) + ((s2 * 125) >> 8))) >> 8;
-            int w = (wm[i] * (((p1w[i1] * kWine) >> 8) + ((s2 * 130) >> 8))) >> 8;
-            int c = (wc[i] * (baseA + ((p1c[i1] * kCore) >> 8) + ((s2 * 52) >> 8))) >> 8;
+            int amount=gain;
+            if(p<topEnd){
+                if(fire && p>topEnd*36/100)amount=amount*42/100;
+                if(bolt)amount=amount*26/100;
+            }
+            softLevels[p]=new SoftLevel{
+                Fog=((p1f[i1]*kFog)>>8)+((s2*185)>>8),
+                Mid=((p1m[i1]*kMid)>>8)+((s2*125)>>8),
+                Wine=((p1w[i1]*kWine)>>8)+((s2*130)>>8),
+                Core=baseA+((p1c[i1]*kCore)>>8)+((s2*52)>>8), Gain=amount
+            };
+        }
+    }
+
+    static void SoftRenderStrip(SoftStrip s)
+    {
+        if (s == null || s.Count == 0) return;
+        int n=s.Count;
+        int[] dst=s.Dst,buf=s.Buf,tint=softTint;
+        ushort[] ph=s.Phase;
+        byte[] wc=s.WC,wm=s.WM,wf=s.WF;
+        var levels=softLevels;
+        for(int i=0;i<n;i++){
+            int p=ph[i];
+            int f=wf[i]*levels[p].Fog>>8;
+            int m=wm[i]*levels[p].Mid>>8;
+            int w=wm[i]*levels[p].Wine>>8;
+            int c=wc[i]*levels[p].Core>>8;
 
             // Near-black garnet in shadow. The core is constrained even at full power.
             int a=Math.Min(255,(f*124+m*168+w*108+c*206)>>8);
             int raw=(f*22+m*36+w*18+c*68)>>8;
             int r=raw<=45?raw:45+(raw-45)*65/(raw+21);
             r=Math.Min(a,r);
-            int amount=gain;
-            if(p<topEnd){
-                if(Fx.Fire.On && p>topEnd*36/100)amount=amount*42/100;
-                if(bolt)amount=amount*26/100;
-            }
+            int amount=levels[p].Gain;
             r=r*amount>>8;a=a*amount>>8;
-            buf[dst[i]]=(a<<24)|((r*tr/255)<<16)|((r*tg/255)<<8)|r*tb/255;
+            buf[dst[i]]=(a<<24)|tint[r];
         }
 
         BitmapData bd = s.Bmp.LockBits(new Rectangle(0, 0, s.W, s.H), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);

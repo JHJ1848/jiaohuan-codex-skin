@@ -14,6 +14,7 @@ using System.Windows.Forms;
 partial class Arc
 {
     static volatile bool animationsPaused;
+    long railResumeAt;
     static string AnimationStateFile{get{return Path.Combine(Path.GetDirectoryName(EffectsFile),"animations.txt");}}
     ToolStripMenuItem pauseItem;
     void ToggleAnimations(){
@@ -35,11 +36,17 @@ partial class Arc
         PreparePanes();
         composerFade.Reset();
         foreach(var pane in returningPanes)pane.Fade.Reset();
-        lock(paperLock){paperGoal=null;paperReady=null;lastPaperPaint=null;}
+        lock(paperLock){paperGoal=null;paperReady=null;lastPaperPaint=previousPaperPaint=null;}
         irisPane.HideSafe();sideFirePane.HideSafe();dustPane.HideSafe();
         lastSideVersion=-1;lastSideFire=lastTopDrawSec=lastPaperDispatch=-1;
         pausedConfig=null;frameCount=0;previousSubmission=0;
-        if(!paused){irisPane.Fade.Arm(Clock.ElapsedMilliseconds);sideFirePane.Fade.Arm(Clock.ElapsedMilliseconds);}
+        if(paused)sidePane.HideSafe();
+        else{
+            // The native list may have moved while its overlay was paused.
+            railResumeAt=Clock.ElapsedMilliseconds;
+            RebindRail();
+            irisPane.Fade.Arm(railResumeAt);sideFirePane.Fade.Arm(railResumeAt);
+        }
         uiWake.Set();sideTrackWake.Set();followWake.Set();scanWake.Set();
     }
     Arc()
@@ -380,6 +387,7 @@ partial class Arc
     {
         if(m.Msg==WM_INPUT_LOCAL){MouseSignal(m.LParam);base.WndProc(ref m);return;}
         if(m.Msg==WM_SIDE_READY){ApplySideNow();return;}
+        if(m.Msg==WM_HALO_READY){HaloReady();return;}
         if(m.Msg==WM_ARC_FOLLOW){ QuickPin();if(motion==null){ArrangePanes(activeTargetHwnd);ApplyMasks();}return; }
         if(m.Msg==WM_ARC_MASK){if(motion==null)ApplyMasks();return;}
         if (m.Msg == WM_APP_HIDE_ALL)
@@ -401,7 +409,7 @@ partial class Arc
         switchMidpoint=expectHeaderUntil=0;mainHeader="";
         nativeDrag=false;ReleaseMotion(false);eyeCarryUntil=0;
         if(quickMenu!=null&&!quickMenu.IsDisposed)quickMenu.Hide();
-        paperGoal=null;paperReady=null;
+        paperGoal=null;paperReady=null;lastPaperPaint=previousPaperPaint=null;
         irisPane.HideSafe();
         dustPane.HideSafe();
         sideFirePane.HideSafe();

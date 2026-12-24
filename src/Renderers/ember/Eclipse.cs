@@ -1,11 +1,16 @@
 ﻿using System;
 using System.Runtime.Serialization;
+using System.Threading.Tasks;
 
 partial class Arc
 {
+    // Fixed partitions, not one task per row. The outer worker is already
+    // overlapping the desktop read with computation, so leave headroom for Codex.
+    static readonly int HaloLanes=Math.Max(1,Math.Min(4,Environment.ProcessorCount/4));
+    static readonly ParallelOptions HaloOptions=new ParallelOptions{MaxDegreeOfParallelism=HaloLanes};
     [DataContract]
     public sealed class EclipseOptions {
-        [DataMember] public int Hz=60, Density=100, Sharpness=100, Warp=100, Sparks=100;
+        [DataMember] public int Hz=120, Density=100, Sharpness=100, Warp=100, Sparks=100;
         [DataMember] public bool IgnoreEffort, IgnoreDuration;
         public EclipseOptions Copy(){return (EclipseOptions)MemberwiseClone();}
         public void Validate(){
@@ -34,7 +39,8 @@ partial class Arc
                 var e=cfg.Eclipse;
                 double depth=e.IgnoreEffort||effort<=0?1:.50+.145*Math.Min(5,effort);
                 double age=e.IgnoreDuration?1:.82+.27*(1-Math.Exp(-Math.Max(0,t-eye.since)/36));
-                peak=Light=depth*age;
+                double attack=Math.Min(1,(t-opened)/.22);
+                peak=Light=depth*age*attack*attack*(3-2*attack);
             }else if(!eye.busy&&fired){
                 if(release<0)release=t;
                 double f=Math.Min(1,(t-release)/1.6);
@@ -57,6 +63,7 @@ partial class Arc
         readonly Spark[] pool=new Spark[64];
         struct Spark {public double birth,life,theta,bend,travel;}
         int[] polar;
+        int[] litStart,litEnd;
         readonly int[] radial=new int[5440];
         readonly double[] waveAt=new double[N],reach=new double[N];
         // A smooth, moving flow shared by eight neighbouring angular samples.
@@ -137,7 +144,12 @@ partial class Arc
                     double cx=FlowNoise(x,z+1,fv)-FlowNoise(x,z-1,fv);
                     double cy=FlowNoise(x-1,z,fv)-FlowNoise(x+1,z,fv);
                     double f=FlowNoise(x,y,fu)/255;
-                    double haze=FlowNoise(x+(int)(warp*cx*.04),z+(int)(warp*cy*.045),fv)/255;
+                    // Interpolate both warped coordinates. Truncating here made an
+                    // entire angular sector jump when it crossed a texel boundary.
+                    double wx=x+warp*cx*.04,wy=z+fv+warp*cy*.045;
+                    int ix=(int)Math.Floor(wx),iy=(int)Math.Floor(wy);
+                    double left=FlowNoise(ix,iy,wy-iy);
+                    double haze=(left+(FlowNoise(ix+1,iy,wy-iy)-left)*(wx-ix))/255;
                     double head=front*1.48-.18-d;
                     double echo=second*1.7-.32-d;
                     double crest=Sat(1-Math.Abs(head)*8.5),tail=Sat(1-Math.Abs(head-.12)*4);
@@ -155,6 +167,7 @@ partial class Arc
         void Map(int w,int size){
             if(width==w&&diam==size)return;
             width=w;diam=size;polar=new int[w*w];
+            litStart=null;
             double radius=size*253d/512;
             // Mirror the quadrant. A packed entry stores angle and 1/4096 R distance.
             for(int y=0;y<w/2;y++)for(int x=0;x<w/2;x++){
@@ -182,7 +195,7 @@ partial class Arc
             double spread=Math.Min(job.Moon?1.35:1,Math.Max(.4,room));
             extent=1/(spread*Math.Max(.4,Math.Min(1,h.Size)));
             sharp=p.Sharpness/100.0;
-            if(lastExtent!=extent||lastSharp!=sharp){
+            if(litStart==null||lastExtent!=extent||lastSharp!=sharp){
                 lastExtent=extent;lastSharp=sharp;
                 for(int i=1;i<radial.Length;i++){
                     double d=(i-123)/4096d;
@@ -191,6 +204,16 @@ partial class Arc
                     double q=Sat(1-Math.Abs(d)*67);
                     int rim=(int)(32*q/(1+Math.Abs(d)*170*sharp));
                     radial[i]=k|(rim<<16)|(d<0?1<<24:0)|(1<<25);
+                }
+                // Polar distance is monotonic along each half-row. Skip only
+                // zero-valued radial entries, independent of animation phase.
+                int half=w/2;
+                if(litStart==null){litStart=new int[half];litEnd=new int[half];}
+                for(int y=0;y<half;y++){
+                    int mid=y*w+half,lo=0,hi=half;
+                    while(lo<hi&&radial[polar[mid+lo]>>11]==0)lo++;
+                    while(hi>lo&&radial[polar[mid+hi-1]>>11]==0)hi--;
+                    litStart[y]=lo;litEnd[y]=hi;
                 }
             }
             for(int k=0;k<N;k++){
@@ -204,7 +227,12 @@ partial class Arc
             }
             Advance(t,warp,job.Moon);
             double threadScale=job.Moon?34:29;
-            for(int a=0;a<A;a++){
+            if(HaloLanes==1)Fill(0,A,t,warp,density,amp,strength,threadScale);
+            else Parallel.For(0,HaloLanes,HaloOptions,lane=>Fill(A*lane/HaloLanes,A*(lane+1)/HaloLanes,
+                t,warp,density,amp,strength,threadScale));
+        }
+        void Fill(int start,int end,double t,double warp,double density,double amp,double strength,double threadScale){
+            for(int a=start;a<end;a++){
                 int lane=(a>>3)*N;
                 double phase=t*2.75+phase2[a>>3]*7;
                 double pulse=.5+.5*Math.Sin(phase+.85*Math.Sin(t*1.14+speed[a]*5));
@@ -231,7 +259,8 @@ partial class Arc
             }
         }
         double extent,sharp;
-        public int Sample(int i){
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        int Sample(int i){
             int key=polar[i],r=radial[key>>11];
             if(r==0)return 0;
             int a=key&Mask,j=a*N+((r>>8)&255),f=r&255;
@@ -240,6 +269,27 @@ partial class Arc
             int power=(r&(1<<24))!=0?0:(value>>8)&255;
             power+=(((r>>16)&255)*rimGain[a])>>7;
             return ink[Math.Min(255,power)]+(value&unchecked((int)0xff000000));
+        }
+        public void Composite(int[] dest){
+            int rows=width/2*2;
+            if(dest.Length<256*256||HaloLanes==1){CompositeRows(dest,0,rows);return;}
+            Parallel.For(0,HaloLanes,HaloOptions,lane=>
+                CompositeRows(dest,rows*lane/HaloLanes,rows*(lane+1)/HaloLanes));
+        }
+        void CompositeRows(int[] dest,int start,int end){
+            int half=width/2;
+            for(int y=start;y<end;y++){
+                int row=y<half?y:2*half-1-y,mid=y*width+half;
+                int lo=litStart[row],hi=litEnd[row];
+                CompositeRange(dest,mid-hi,mid-lo);
+                CompositeRange(dest,mid+lo,mid+hi);
+            }
+        }
+        void CompositeRange(int[] dest,int start,int end){
+            for(int i=start;i<end;i++){
+                int corona=Sample(i);
+                if(corona!=0)dest[i]=Over(corona,dest[i]);
+            }
         }
         public void Embers(PaperJob job,int[] dest,int w){
             double t=job.Phase,r=job.Diameter*253d/512;

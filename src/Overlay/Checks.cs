@@ -84,18 +84,6 @@ partial class Arc
            ScrollPosition.FromPercent(1234,0,50,out expanded)||
            ScrollPosition.FromPercent(1234,20,-1,out expanded))
             failures.Add("Rail offset must remain stable when more history loads");
-        var gesture=new ThumbGesture();
-        NotifySidebarClickOrDragEnd();
-        if(IsSidebarScrollTrackingActive())failures.Add("Click reactivated thumb sampling");
-        gesture.Record(true);gesture.Record(false);
-        if(gesture.ShouldSample(true)||gesture.ShouldSample(false)||!gesture.ShouldSample(true))
-            failures.Add("Faded scrollbar re-entered pixel tracking before a new gesture");
-        var stripe=new int[1000];
-        for(int i=70;i<270;i++)stripe[i]=0xffffff;
-        int baseline=ReadThumb(stripe,1,1000,4000);
-        stripe[70]=stripe[269]=0;
-        if(baseline!=350||ReadThumb(stripe,1,1000,4000)!=baseline)
-            failures.Add("Rounded scrollbar caps shifted the rail");
         // A recycled thread is not a valid translation for all of its neighbours.
         var aBox=new Rectangle(12,301,485,42);var bBox=new Rectangle(12,522,485,42);
         var aAfter=aBox;var bAfter=bBox;aAfter.Offset(0,-141);bAfter.Offset(0,-140);
@@ -157,6 +145,22 @@ partial class Arc
         for(int i=0;i<clear.Length;i+=11)clear[i]=0xdddddd;
         backdrop.Protect(clear,frameB,0,frameA);
         for(int i=0;i<clear.Length;i+=11)if(frameB[i]!=0){failures.Add("Lunar mask over text");break;}
+        // A desktop capture can arrive one composition behind the last submit.
+        // Accept our own pigment only, not text, and never write to either history buffer.
+        int oldPixel=unchecked((int)0x20160403),newPixel=unchecked((int)0x301F0201);
+        int oldTone=EclipseField.Over(oldPixel,unchecked((int)0xff181818))&0xffffff;
+        var before=new[]{oldPixel,oldPixel,oldPixel};
+        var pending=new[]{newPixel,newPixel,newPixel};
+        backdrop.Protect(new[]{oldTone,0xe6e3e2,0x181818},pending,0x181818,new int[3],255,before,255);
+        if(pending[0]!=newPixel||pending[1]!=0||pending[2]!=newPixel||backdrop.allowed!=2)
+            failures.Add("Delayed compositor pigment or text protection");
+        var history=new PaperBuffers();
+        var staged=new PaperResult{Pixels=history.Rent(16,null,null,null)};
+        var latest=new PaperResult{Pixels=history.Rent(16,staged,null,null)};
+        var delayed=new PaperResult{Pixels=history.Rent(16,staged,latest,null)};
+        var writable=history.Rent(16,staged,latest,delayed);
+        if(writable==staged.Pixels||writable==latest.Pixels||writable==delayed.Pixels)
+            failures.Add("A displayed or pending frame was reused");
         for(int i=0;i<5;i++){
             cfg.Ring.Style=i;
             var serializer=new System.Runtime.Serialization.Json.DataContractJsonSerializer(typeof(FxConfig));

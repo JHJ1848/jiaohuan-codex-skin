@@ -420,12 +420,12 @@ partial class Arc : Form
     // Punch through only a measured UIA popup, never an estimated hover area.
     static Rectangle FlyoutBox(AutomationElement el,Rectangle win){
         try{
-            for(int i=0;i<10&&el!=null;i++,el=TreeWalker.RawViewWalker.GetParent(el)){
-                var box=ReadBox(el);
+            for(int i=0;i<10&&el!=null;i++,el=TreeWalker.RawViewWalker.GetParent(el,PopupQuery)){
+                var box=Box(el.Cached.BoundingRectangle);
                 if(box.Width<16 || box.Height<12)continue;
                 if(box.Width>=win.Width*.96&&box.Height>=win.Height*.8)break;
-                var c=(el.Current.ClassName??"").ToLowerInvariant();
-                var k=el.Current.ControlType;
+                var c=(el.Cached.ClassName??"").ToLowerInvariant();
+                var k=el.Cached.ControlType;
                 if(c.Contains("thread-scroll-container")||c.Contains("composerlayoutbody")||
                    c.Contains("sidebar-item")||c.Contains("app-shell-main-content"))break;
                 if(k==ControlType.ToolTip||k==ControlType.Menu||c.Contains("popover")||
@@ -440,7 +440,9 @@ partial class Arc : Form
     }
     static Rectangle PopupAt(IntPtr host,Rectangle win,Point p){
         if(!win.Contains(p)||GetAncestor(WindowFromPoint(p),2)!=host)return Rectangle.Empty;
-        return FlyoutBox(AutomationElement.FromPoint(new System.Windows.Point(p.X,p.Y)),win);
+        AutomationElement el;
+        using(PopupQuery.Activate())el=AutomationElement.FromPoint(new System.Windows.Point(p.X,p.Y));
+        return FlyoutBox(el,win);
     }
     static void AddCut(List<Rectangle> cuts,Rectangle rect,Rectangle win) {
         rect=Rectangle.Intersect(rect,win);
@@ -488,10 +490,11 @@ partial class Arc : Form
                 if(!scroll&&now>=nextSearch && (account || discovered.Count>0 || input || (sidebar&&now>=hold))) {
                     nextSearch=now+(account?180:420);
                     var root=AutomationElement.FromHandle(h);
-                    var hits=root.FindAll(TreeScope.Descendants,query);
+                    AutomationElementCollection hits;
+                    using(PopupQuery.Activate())hits=root.FindAll(TreeScope.Descendants,query);
                     discovered.Clear();
                     foreach(AutomationElement el in hits){
-                        if(el.Current.IsOffscreen)continue;
+                        if(el.Cached.IsOffscreen)continue;
                         AddCut(discovered,FlyoutBox(el,win),win);
                     }
                 }

@@ -1,5 +1,7 @@
 # jiaohuan-codex-skin
 
+[Download for Windows x64](https://github.com/JHJ1848/jiaohuan-codex-skin/releases/latest)
+
 [简体中文](README.zh-CN.md) · [Create a skin](docs/skins.md)
 
 Animated skins for the **Codex desktop app on Windows**. The first skin, **Ember** (暗红余烬), combines smoked glass, dark red lightning and black flames. It draws in separate windows and leaves the Codex installation untouched.

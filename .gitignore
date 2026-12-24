@@ -1,0 +1,15 @@
+/build/
+/dist/
+/local/
+.vs/
+.idea/
+*.user
+*.exe
+*.pdb
+*.zip
+*.lnk
+*.sqlite*
+phrases.json
+status.txt
+.env
+.env.*

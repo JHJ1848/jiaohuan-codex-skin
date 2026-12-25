@@ -17,11 +17,47 @@ Animated skins for the **Codex desktop app on Windows**. The first skin, **Ember
 - **Flames** respond to the effort level shown in Codex and the elapsed time of the current task. They do not measure the model’s internal reasoning.
 - **Quick phrases** live next to the composer. Open **常用语**, select **＋** to add a phrase, or choose **编辑** to edit it. **Clicking a phrase submits it to the active conversation.** The list starts empty.
 
-## Run on Windows
+## Install and update (Windows)
 
 Use the Microsoft Store version of Codex on 64-bit Windows with .NET Framework 4.x. Sign in to Codex first. A dark appearance works best.
 
-If you have a built ZIP, extract the **entire folder**. If you cloned this repository, [build it first](#build-from-source).
+Choose the method that fits your setup:
+
+| Scenario | Recommended method |
+| --- | --- |
+| Fresh standard install (no local build) | **Option 1: Prebuilt release installer** (`install-ember.cmd`) |
+| Fresh install or in-place upgrade (auto-backup, preserves `reference.bin`) | **Option 2: One-command installer / updater** (`tools/install-ember.ps1`) |
+| Try once without installing | **Option 3: Portable ZIP** (`LaunchCodex.exe`) |
+
+### Option 1: Fresh install from prebuilt release (`v0.0.4`)
+
+Download [install-ember.cmd](https://github.com/JHJ1848/jiaohuan-codex-skin/releases/download/v0.0.4/install-ember.cmd) and run it, or paste this into Windows PowerShell (no GitHub login or local build required). It verifies the script and ZIP SHA-256, installs to `%LOCALAPPDATA%\CodexObsidian`, and enables automatic follow at Windows sign-in.
+
+```powershell
+$f = Join-Path $env:TEMP "$([guid]::NewGuid()).cmd"
+Invoke-WebRequest -UseBasicParsing 'https://github.com/JHJ1848/jiaohuan-codex-skin/releases/download/v0.0.4/install-ember.cmd' -OutFile $f
+if ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne '28C5F0BC1B910E1BA069C615CA745914C7BBA23273EAD95BEF19441B3C88D092') { throw 'SHA256 mismatch' }
+& $f
+```
+
+The prebuilt installer refuses to overwrite a different existing version. Do not replace a local-artwork build with the standard release package; use Option 2 to upgrade instead.
+
+### Option 2: Install or update in place (`tools/install-ember.ps1`)
+
+Run the same PowerShell command for both fresh installs and upgrades to `v0.0.4`. It verifies the script and source archive SHA-256, builds locally with the built-in .NET Framework 4.x compiler, runs offline self-tests, backs up existing runtime files (`backup-*`) with automatic rollback on failure, and automatically preserves local artwork (`reference.bin`), settings, and saved phrases. Close the Ember settings and phrase editor windows before upgrading.
+
+```powershell
+$f = Join-Path $env:TEMP "$([guid]::NewGuid()).ps1"
+Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/JHJ1848/jiaohuan-codex-skin/f6f5575259a07ace58d3669456d6a552ee83d6a2/tools/install-ember.ps1' -OutFile $f
+if ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne '77B42E4314529A100272FFF65A25D0675A2E6E0CD1A32B3F79B49431FC67374C') { throw 'SHA256 mismatch' }
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f
+```
+
+Append `-VerifyOnly` to the last line to verify the download, build, and self-tests without modifying your installation.
+
+### Option 3: Portable ZIP and daily controls
+
+If you downloaded a release ZIP, extract the **entire folder**. If you cloned this repository, [build it first](#build-from-source) or run `.\tools\install-ember.ps1`.
 
 | Goal | Action |
 | --- | --- |
@@ -40,6 +76,7 @@ Run PowerShell from the repository root. The build uses the .NET Framework C# co
 ```powershell
 .\build.ps1 -List
 .\build.ps1 -Skin ember -Test -Package
+.\tools\install-ember.ps1 -VerifyOnly
 ```
 
 | Output | Location |

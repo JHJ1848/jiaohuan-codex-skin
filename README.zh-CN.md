@@ -8,11 +8,45 @@
 
 ![暗红余烬离线演示，使用模拟会话](docs/ember.png)
 
-## 使用
+## 安装与升级
 
 先安装并登录 Microsoft Store 版 Codex。需要 64 位 Windows 和 .NET Framework 4.x，建议使用深色外观。
 
-完整解压构建好的 ZIP 后，任选一种启动方式。
+| 场景 | 推荐方式 |
+| --- | --- |
+| 首次安装标准版（免编译） | **方式一：Release 预编译包一键安装** |
+| 首次安装或就地升级（自动备份、保留个人素材） | **方式二：`tools/install-ember.ps1` 一键安装/升级** |
+| 仅试用不安装 | **方式三：解压便携 ZIP 运行 `LaunchCodex.exe`** |
+
+### 方式一：预编译标准包一键首次安装（`v0.0.4`）
+
+下载 [install-ember.cmd](https://github.com/JHJ1848/jiaohuan-codex-skin/releases/download/v0.0.4/install-ember.cmd) 并运行，或在 PowerShell 中执行以下命令（无需登录 GitHub、无需本地编译）。命令会校验脚本与 ZIP 的 SHA-256，安装到 `%LOCALAPPDATA%\CodexObsidian` 并启用登录时自动跟随。
+
+```powershell
+$f = Join-Path $env:TEMP "$([guid]::NewGuid()).cmd"
+Invoke-WebRequest -UseBasicParsing 'https://github.com/JHJ1848/jiaohuan-codex-skin/releases/download/v0.0.4/install-ember.cmd' -OutFile $f
+if ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne '28C5F0BC1B910E1BA069C615CA745914C7BBA23273EAD95BEF19441B3C88D092') { throw 'SHA256 mismatch' }
+& $f
+```
+
+预编译安装器不会覆盖已有不同版本；个人素材版请勿用标准包替换，升级请使用方式二。
+
+### 方式二：一键安装或就地升级（`tools/install-ember.ps1`）
+
+首次安装与升级到 `v0.0.4` 使用同一条命令。脚本会校验自身与源码归档的 SHA-256，调用系统自带的 .NET Framework 4.x 编译器构建并运行离线自测；检测到已有安装时会先备份运行时文件（`backup-*`），失败自动回滚，并自动保留个人素材 `reference.bin`、特效配置与常用语。升级前请先关闭特效设置和常用语编辑窗口。
+
+```powershell
+$f = Join-Path $env:TEMP "$([guid]::NewGuid()).ps1"
+Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/JHJ1848/jiaohuan-codex-skin/f6f5575259a07ace58d3669456d6a552ee83d6a2/tools/install-ember.ps1' -OutFile $f
+if ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne '77B42E4314529A100272FFF65A25D0675A2E6E0CD1A32B3F79B49431FC67374C') { throw 'SHA256 mismatch' }
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f
+```
+
+如需仅校验下载、编译和自测而不改动本机安装，在最后一行末尾追加 `-VerifyOnly`。
+
+### 方式三：便携试用与常用控制
+
+完整解压构建好的 ZIP 后，任选一种启动方式；若已克隆仓库，也可直接执行 `.\tools\install-ember.ps1`。
 
 - **试用**。双击 `LaunchCodex.exe`，保留同目录中的素材文件。
 - **自动跟随**。双击 `Setup.exe` 并确认。跟随程序会在登录 Windows 后等待，只在你打开 Codex 时加载特效。
@@ -34,6 +68,7 @@
 ```powershell
 .\build.ps1 -List
 .\build.ps1 -Skin ember -Test -Package
+.\tools\install-ember.ps1 -VerifyOnly
 ```
 
 程序和离线预览位于 `build/ember/standard/`，分享包位于 `dist/`。现在按构建参数选择皮肤，一次只能运行一套。标准包不包含本地专用眼纹素材。新增皮肤和本地素材格式见[开发指南](docs/skins.md)。

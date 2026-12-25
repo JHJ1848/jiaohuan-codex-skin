@@ -95,7 +95,6 @@ partial class Arc
     FxDrawer drawer;
     static long testArcMs=-5000;
     static long LastArcMs(){return Math.Max(testArcMs,System.Threading.Interlocked.Read(ref lastKeyMs));}
-    ToolStripMenuItem eyeItem;
     void ApplyFx(FxConfig cfg){
         var old=Fx;
         Fx=cfg;
@@ -105,7 +104,6 @@ partial class Arc
         composerOxideEnabled=cfg.Glass.On&&cfg.Glass.Glow>0;
         topChromeEnabled=cfg.Top.On;
         irisEnabled=Skin.LocalArt&&cfg.Eye.On;
-        if(eyeItem!=null)eyeItem.Checked=irisEnabled;
         if(live!=null && (old.Glass.Glow!=cfg.Glass.Glow||old.Glass.On!=cfg.Glass.On||old.Glass.Bright!=cfg.Glass.Bright))
             RequestPlate(live.EditorRect.Width,live.EditorRect.Height);
         if(railTiles!=null&&(old.Side.Bright!=cfg.Side.Bright||old.Side.Size!=cfg.Side.Size||old.Side.Palette!=cfg.Side.Palette)){
@@ -121,7 +119,7 @@ partial class Arc
         if(!old.Top.Same(cfg.Top))lastTopDrawSec=-1;
         if(!old.Account.Same(cfg.Account))lastSideFire=-1;
         if(!old.Eye.Same(cfg.Eye)||!old.Halo.Same(cfg.Halo)||old.Eclipse!=cfg.Eclipse)lastPaperDispatch=-1;
-        SyncTrayChecks(false);uiWake.Set();
+        uiWake.Set();
     }
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern bool SetForegroundWindow(IntPtr window);
@@ -134,7 +132,6 @@ partial class Arc
             drawer.BringToFront();drawer.Activate();return;
         }
         if(quickMenu!=null)quickMenu.CloseList();
-        var menu=tray==null?null:tray.ContextMenuStrip;
         var form=new FxDrawer(this);
         form.PassiveOpen=fromGear&&GetForegroundWindow()==activeTargetHwnd;
         drawer=form;
@@ -142,7 +139,6 @@ partial class Arc
         Action release=delegate{
             if(!ReferenceEquals(drawer,form))return;
             drawer=null;
-            if(menu!=null&&!menu.IsDisposed)menu.Enabled=true;
             stackDirty=true;uiWake.Set();
         };
         form.FormClosing+=delegate(object sender,FormClosingEventArgs args){
@@ -156,7 +152,6 @@ partial class Arc
         form.FormClosed+=delegate{release();};
         form.Disposed+=delegate{release();};
         try{
-            if(menu!=null)menu.Enabled=false;
             form.Show();
             if(!form.PassiveOpen)form.Activate();
         }catch{form.Dispose();throw;}
@@ -431,7 +426,7 @@ partial class Arc
             try{draft.Validate();SaveFx(path,draft);}
             catch(Exception ex){
                 if(!(ex is IOException)&&!(ex is UnauthorizedAccessException)&&!(ex is System.Runtime.Serialization.SerializationException))throw;
-                error.Text="未保存，请检查目录";error.ForeColor=Color.Salmon;error.Invalidate();return;
+                error.Text="保存失败";error.ForeColor=Color.Salmon;error.Invalidate();return;
             }
             keep=true;Close();
         }
@@ -439,6 +434,7 @@ partial class Arc
             host=owner;path=settingsPath??EffectsFile;original=Fx.Copy();draft=original.Copy();
             var sc=owner.live;
             var area=sc.ChatPanelRect;
+            if(area.IsEmpty)area=GetWindowScreenRect(activeTargetHwnd);
             if(area.IsEmpty)area=Screen.FromHandle(owner.Handle).WorkingArea;
             var work=Screen.FromRectangle(area).WorkingArea;
             area=Rectangle.Intersect(area,work);
@@ -450,7 +446,7 @@ partial class Arc
             Text="暗红余烬 · 特效设置";BackColor=bg;ForeColor=Color.FromArgb(243,236,235);
             ClientSize=new Size(D(482),D(510));
             int right=Math.Min(work.Right,area.Right)-D(10);
-            int bottom=Math.Min(work.Bottom-6,sc.EditorRect.Top-D(64));
+            int bottom=Math.Min(work.Bottom-6,sc.EditorRect.IsEmpty?area.Bottom-D(10):sc.EditorRect.Top-D(64));
             Location=new Point(Math.Max(work.Left,right-Width),Math.Max(work.Top+6,bottom-Height));
             using(var shape=Rim(0,0,Width,Height,D(16)))Region=new Region(shape);
             int tw=Width,th=Height;
@@ -496,7 +492,8 @@ partial class Arc
             }
 
             ActionAt(false,"恢复默认",13,460,90,35,delegate{draft=new FxConfig();Preview();Render();}).Quiet=true;
-            Add(error,false,111,460,175,35);error.ForeColor=muted;
+            ActionAt(false,"退出皮肤",109,460,89,35,Application.Exit).Quiet=true;
+            Add(error,false,201,460,88,35);error.ForeColor=muted;
             ActionAt(false,"取消",292,460,79,35,Close);
             ActionAt(false,"保存",381,460,84,35,Save).Primary=true;
             FormClosed+=delegate{Finish();};
@@ -612,7 +609,7 @@ partial class Arc
         void Preview(){
             if(finished)return;
             changed=true;draft.Validate();host.ApplyFx(draft.Copy());
-            error.ForeColor=muted;error.Text="预览中 · 尚未保存";error.Invalidate();UpdateScore();
+            error.ForeColor=muted;error.Text="尚未保存";error.Invalidate();UpdateScore();
         }
         void Slider(string title,int y,int lo,int hi,float initial,Action<float> change,string unit){
             LabelAt(true,title,4,y,69,35);

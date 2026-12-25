@@ -17,8 +17,6 @@ partial class Arc
     readonly LayeredSurface composerSurface = new LayeredSurface();
     readonly TopChromeCache topCache = new TopChromeCache();
 
-    NotifyIcon tray;
-    ToolStripMenuItem miPlateToggle, miPlate0, miPlate25, miPlate45, miPlate65, miOxideToggle, miTopChromeToggle;
 
     bool topChromeEnabled = true;
 

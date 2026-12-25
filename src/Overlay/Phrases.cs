@@ -53,13 +53,26 @@ partial class Arc
         readonly Arc owner;
         Bitmap plate;
         Rectangle tab;
+        Point savedInset;
+        IntPtr savedHost;
+        Rectangle CompactTab(Rectangle client,bool reuse){
+            int w=D(66),h=D(32);
+            int right=client.Right-(reuse?savedInset.X:D(18));
+            int bottom=client.Bottom-(reuse?savedInset.Y:D(154));
+            right=Math.Max(client.Left+w,Math.Min(client.Right,right));
+            bottom=Math.Max(client.Top+client.Height/2+h,Math.Min(client.Bottom,bottom));
+            return new Rectangle(right-w,bottom-h,w,h);
+        }
         static readonly Color panel=Color.FromArgb(21,20,21),ink=Color.FromArgb(236,231,230),dim=Color.FromArgb(180,168,169),accent=Color.FromArgb(Skin.Accent);
         const int PageSize=6;
         string[] rows=new string[0];
         int start,hover=-1,pressed=-1;
         float scale=1,lastFontDpi;Font uiFont;
         string note="";
-        bool open,editing,sending,broken;
+        bool open,editing,sending,broken,controlsOnly;
+        public void Warn(string message){
+            MessageBox.Show(message,Skin.Name,MessageBoxButtons.OK,MessageBoxIcon.Warning);
+        }
         long noticeUntil,acceptAt;
         int edge,bottom,available;
         IntPtr host;
@@ -80,7 +93,7 @@ partial class Arc
             return p;
         }}
         public void FadeAway(){
-            if(!Visible)return;
+            if(!Visible||controlsOnly)return;
             // An expanded list must stop accepting sends as soon as chat is gone.
             if(open||editing){Hide();CloseList();return;}
             double alpha=Math.Min(254,owner.composerFade.Alpha)/255.0;
@@ -120,18 +133,38 @@ partial class Arc
             var settings=owner.drawer;
             var front=GetForegroundWindow();
             bool inSettings=settings!=null&&settings.IsHandleCreated&&front==settings.Handle;
-            if(editing||h==IntPtr.Zero||(h!=front&&!inSettings)||sc.EditorRect.IsEmpty||isMoveSizing){
+            if(editing||h==IntPtr.Zero||(h!=front&&!inSettings)||isMoveSizing||!HostVisible(h)){
                 if(Visible)Hide();if(!editing)CloseList();return;
             }
-            var r=sc.EditorRect;
-            float dpi=Math.Min(3f,Math.Max(.8f,sc.DpiScale));
-            bool changed=h!=host||r!=lastEditor||scale!=dpi||currentTitle!=sc.Title;
-            if(h!=host||currentTitle!=sc.Title)CloseList();
-            host=h;lastEditor=r;scale=dpi;currentTitle=sc.Title;
-            if(!LayoutMenu(sc,changed)){if(Visible)Hide();return;}
+            bool compact=sc==null||sc.EditorRect.IsEmpty;
+            if(compact||h!=host||currentTitle!=sc.Title)CloseList();
+            host=h;
+            if(!compact){
+                float dpi=Math.Min(3f,Math.Max(.8f,sc.DpiScale));
+                bool changed=controlsOnly||sc.EditorRect!=lastEditor||scale!=dpi||currentTitle!=sc.Title;
+                lastEditor=sc.EditorRect;scale=dpi;currentTitle=sc.Title;
+                compact=!LayoutMenu(sc,changed);
+                if(!compact){
+                    savedHost=h;
+                    savedInset=new Point(sc.ClientRect.Right-tab.Right,sc.ClientRect.Bottom-tab.Bottom);
+                }
+            }
+            if(compact){
+                CloseList();
+                scale=GetWindowDpiScale(h);
+                var client=GetClientScreenRect(h,GetWindowScreenRect(h));
+                tab=CompactTab(client,h==savedHost);
+                if(!client.Contains(tab)){Hide();return;}
+                Place();
+            }
+            if(compact!=controlsOnly){
+                controlsOnly=compact;hover=pressed=-1;
+                AccessibleName=compact?"皮肤设置与动画开关":"常用语";
+                Invalidate();
+            }
             foreach(var cut in cutouts)if(Bounds.IntersectsWith(cut)){if(Visible)Hide();return;}
             // This is a normal WinForms window, unlike the per-pixel layered panes.
-            double opacity=owner.composerFade.Alpha/255.0;
+            double opacity=controlsOnly?1:owner.composerFade.Alpha/255.0;
             if(passthrough){passthrough=false;UpdateStyles();}
             if(Opacity!=opacity)Opacity=opacity;
             if(!Visible){Show();stackDirty=true;}
@@ -166,6 +199,20 @@ partial class Arc
                 menu.rows=new string[]{"继续","评估一下方案","较长的常用语用于检查窄窗口和编辑区域"};
                 foreach(float dpi in new[]{1f,1.5f,2f}){
                     menu.scale=dpi;
+                    var moved=new Rectangle(300,140,1250,850);
+                    menu.savedInset=new Point(130,158);
+                    var compactTab=menu.CompactTab(moved,true);
+                    if(compactTab.Right!=moved.Right-130||compactTab.Bottom!=moved.Bottom-158||
+                       !moved.Contains(menu.CompactTab(moved,false)))
+                        failures.Add("Compact buttons did not follow the host");
+                    menu.controlsOnly=true;menu.open=false;
+                    menu.tab=new Rectangle(100,100,menu.D(66),menu.D(32));
+                    menu.Place();
+                    if(menu.Hit(new Point(menu.D(17),menu.D(16)))!=4 ||
+                       menu.Hit(new Point(menu.D(50),menu.D(16)))!=5 ||
+                       menu.Hit(new Point(0,menu.D(16)))!=-1)
+                        failures.Add("Compact controls must only expose settings and animation toggle");
+                    menu.controlsOnly=false;
                     foreach(int right in new[]{2560,1800,2559}){
                         var sc=new Scene{ClientRect=new Rectangle(0,0,2560,1528),
                             ChatPanelRect=new Rectangle(540,54,(right==2559?2560:right)-540,1474),
@@ -199,6 +246,7 @@ partial class Arc
                 if(p.X>=Width-tail-D(32))return 5;
                 if(p.X>=Width-tail-D(65))return 4;
             }
+            if(controlsOnly)return -1;
             if(!open)return 0;
             if(p.Y<D(43))return p.X>=Width-D(40)?0:p.X>=Width-D(85)?1:-1;
             int at=(p.Y-D(43))/D(37);
@@ -227,6 +275,7 @@ partial class Arc
             else if(e.Button!=MouseButtons.Left)return;
             if(k==5){owner.ToggleAnimations();return;}
             if(k==4){if(!sending)owner.ShowSettings(true);return;}
+            if(controlsOnly)return;
             if(k==0){if(open)CloseList();else{Reload();open=true;hover=-1;Place();Invalidate();}return;}
             if(broken)return;
             if(k==2||k==3){int n=start+(k==2?-capacity:capacity);if(n>=0&&n<rows.Length){start=n;hover=-1;Place();Invalidate();}return;}
@@ -267,7 +316,7 @@ partial class Arc
                 pen.Width=scale*2.4f;
                 for(int j=0;j<8;j++){g.DrawLine(pen,0,-radius,0,-scale*8);g.RotateTransform(45);}
                 g.Restore(hold);
-                if(!open){pen.Width=1;pen.Color=Color.FromArgb(76,63,60);g.DrawLine(pen,Width-D(65),D(7),Width-D(65),Height-D(7));}
+                if(!open&&!controlsOnly){pen.Width=1;pen.Color=Color.FromArgb(76,63,60);g.DrawLine(pen,Width-D(65),D(7),Width-D(65),Height-D(7));}
             }
             var state=g.Save();
             g.TranslateTransform(powerX,cy);g.ScaleTransform(scale,scale);
@@ -279,6 +328,7 @@ partial class Arc
                 else {g.FillRectangle(brush,-3,-3.4f,2,6.8f);g.FillRectangle(brush,1,-3.4f,2,6.8f);}
             }
             g.Restore(state);
+            if(controlsOnly)return;
             if(!open){Write(g,"‹",new Rectangle(0,0,D(21),Height),accent,true);Write(g,"常用语",new Rectangle(D(19),0,Width-D(86),Height),ink,true);return;}
             if(Width>=D(218))Write(g,"常用语",new Rectangle(D(12),0,Width-D(166),D(43)),ink);
             Write(g,"＋",new Rectangle(Width-D(83),0,D(43),D(43)),hover==1?ink:accent,true);

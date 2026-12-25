@@ -501,6 +501,7 @@ partial class Arc
         public Rectangle WinRect;
         public Rectangle ClientRect;
         public Rectangle EditorRect;
+        public bool PanelOnly,GeometryOnly;
         public Rectangle SidebarClip;
         public Rectangle SidebarZone;
         public Rectangle ChatPanelRect;

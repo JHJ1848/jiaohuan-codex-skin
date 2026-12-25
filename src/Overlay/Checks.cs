@@ -21,10 +21,29 @@ partial class Arc
         return false;
     }
 
+    static void CheckPanelWithoutComposer(List<string> failures)
+    {
+        var window=new Rectangle(100,80,1250,800);
+        var viewport=new Rectangle(420,162,730,718);
+        var scene=new Scene{ClientRect=window,WinRect=window,LayoutEpoch=7,MenuBarLineY=114,PanelOnly=true};
+        ApplyMainPanel(scene,viewport);
+        if(!CanKeepPanel(scene,window,7)||!scene.EditorRect.IsEmpty||
+           scene.TopChromeBounds.Left!=viewport.Left||scene.TopChromeBounds.Right!=viewport.Right)
+            failures.Add("Missing composer must preserve primary chrome without inventing a send target");
+        var moved=window; moved.Offset(10,0);
+        if(CanKeepPanel(scene,moved,7)||CanKeepPanel(scene,window,8))
+            failures.Add("Stale window or layout accepted for panel-only display");
+        scene.EditorRect=new Rectangle(450,760,600,98);
+        if(CanKeepPanel(scene,window,7))failures.Add("Restored composer still in panel-only mode");
+        scene.EditorRect=Rectangle.Empty;scene.PanelOnly=false;
+        if(CanKeepPanel(scene,window,7))failures.Add("Unverified panel accepted after leaving chat");
+    }
+
     static int RunSelfTest()
     {
         var failures = new List<string>();
         PhraseMenu.CheckLayout(failures);
+        CheckPanelWithoutComposer(failures);
         var fade=new ReturnFade();
         const int baseBlend=0x015a0000;
         if(fade.Apply(baseBlend)!=baseBlend)failures.Add("Unexpected fade before a return");
@@ -84,6 +103,18 @@ partial class Arc
            ScrollPosition.FromPercent(1234,0,50,out expanded)||
            ScrollPosition.FromPercent(1234,20,-1,out expanded))
             failures.Add("Rail offset must remain stable when more history loads");
+        var gesture=new ThumbGesture();
+        NotifySidebarClickOrDragEnd();
+        if(IsSidebarScrollTrackingActive())failures.Add("Click reactivated thumb sampling");
+        gesture.Record(true);gesture.Record(false);
+        if(gesture.ShouldSample(true)||gesture.ShouldSample(false)||!gesture.ShouldSample(true))
+            failures.Add("Faded scrollbar re-entered pixel tracking before a new gesture");
+        var stripe=new int[1000];
+        for(int i=70;i<270;i++)stripe[i]=0xffffff;
+        int baseline=ReadThumb(stripe,1,1000,4000);
+        stripe[70]=stripe[269]=0;
+        if(baseline!=350||ReadThumb(stripe,1,1000,4000)!=baseline)
+            failures.Add("Rounded scrollbar caps shifted the rail");
         // A recycled thread is not a valid translation for all of its neighbours.
         var aBox=new Rectangle(12,301,485,42);var bBox=new Rectangle(12,522,485,42);
         var aAfter=aBox;var bAfter=bBox;aAfter.Offset(0,-141);bAfter.Offset(0,-140);
@@ -518,6 +549,16 @@ partial class Arc
             // Warm up static caches once
             topCache.EnsureStatic(topSurf, sc);
             RenderComposerInto(compSurf, sc, 0.5);
+            var pixels=new int[compSurf.Width*compSurf.Height];
+            try{
+                animationsPaused=true;
+                RenderComposerInto(compSurf,sc,0.6);
+                Marshal.Copy(compSurf.Bits,pixels,0,pixels.Length);
+                if(Array.Exists(pixels,p=>p!=0))failures.Add("Paused composer retained skin pixels");
+            }finally{animationsPaused=false;}
+            RenderComposerInto(compSurf,sc,0.7);
+            Marshal.Copy(compSurf.Bits,pixels,0,pixels.Length);
+            if(!Array.Exists(pixels,p=>(p>>24)!=0))failures.Add("Composer did not return after resume");
             if (topCache.RebuildCount != 1) failures.Add("TopChrome static cache rebuild count unexpected: " + topCache.RebuildCount);
             if (metalStaticRebuilds != 1) failures.Add("Composer static cache rebuild count unexpected: " + metalStaticRebuilds);
 
@@ -647,7 +688,7 @@ partial class Arc
 
             using (var font = new Font("Segoe UI", 14, FontStyle.Regular, GraphicsUnit.Pixel))
             {
-                var titles = new[] { "Profile the rendering loop", "Build the skin catalog", "Tune the glass texture", "Review the tray controls", "Check window scaling", "Write release notes" };
+                var titles = new[] { "Profile the rendering loop", "Build the skin catalog", "Tune the glass texture", "Review the skin controls", "Check window scaling", "Write release notes" };
                 for (int i = 0; i < titles.Length; i++)
                     g.DrawString(titles[i], font, i < 2 ? Brushes.WhiteSmoke : Brushes.Silver, 24, 130 + 44*i);
             }

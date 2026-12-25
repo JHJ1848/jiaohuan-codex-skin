@@ -361,14 +361,6 @@ partial class Arc
     bool marginConfirmed;
     Rectangle lastEyeBox;
     double lastPaperDispatch=-1;
-    int lastTrayLevel=-1;bool lastTrayWork;
-    void UpdateTrayState(Scene sc){
-        if(tray==null || (lastTrayLevel==sc.Effort && lastTrayWork==sc.Busy))return;
-        lastTrayWork=sc.Busy;lastTrayLevel=sc.Effort;
-        string[] names={"未识别","低","中","高","极高","Max"};
-        tray.Text=Skin.Name + " · "+(sc.Busy?"执行中":"空闲")+" · 推理档位 "+names[Math.Max(0,Math.Min(5,sc.Effort))];
-    }
-
     IntPtr eyeHost;
     readonly EyeMotion eye=new EyeMotion();
     readonly EclipseClock eclipse=new EclipseClock();

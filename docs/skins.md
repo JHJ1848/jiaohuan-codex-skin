@@ -22,7 +22,7 @@ Edit `skins/cinder/skin.json` in UTF-8.
 ```
 
 - **id** names the skin directory and build output. Use lowercase ASCII letters, digits and hyphens, starting with a letter.
-- **name** appears in tray labels and shortcuts. Use up to 24 letters, digits, spaces, underscores or hyphens.
+- **name** appears in shortcuts. Use up to 24 letters, digits, spaces, underscores or hyphens.
 - **renderer** selects the C# renderer compiled into this build.
 - **accent** sets the quick-phrase menu accent. Ember's lightning and flame colors are controlled by the renderer.
 
@@ -42,4 +42,4 @@ Copy `src/Renderers/ember/` to a new renderer directory, then update the manifes
 
 The default build excludes the optional animated backdrop. To test an existing compatible pack you have rights to use, place it under `local/<id>/reference.bin` and build with `-LocalArt -Test`. The loader expects 57 PNG frames at 512 × 512 in the format read by `src/Overlay/Backdrop.cs`. The local directory is ignored by Git. **Combining `-LocalArt` with `-Package` includes the artwork in a separate local ZIP.** Review its distribution rights before sharing.
 
-Before submitting a skin, check scrolling, folder collapse, resizing, idle and busy transitions, and tray exit. Do not commit real conversation captures or personal settings.
+Before submitting a skin, check scrolling, folder collapse, resizing, idle and busy transitions, and exiting from settings. Do not commit real conversation captures or personal settings.

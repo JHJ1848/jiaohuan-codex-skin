@@ -48,7 +48,7 @@ internal static partial class Launch
                         { stop.WaitOne(5000); continue; }
                     }
                 }
-                // No repeated polling while the host runs. A manual tray exit lasts
+                // No repeated polling while the host runs. A manual skin exit lasts
                 // for the remaining lifetime of this Codex process.
                 IntPtr[] handles = { stop.SafeWaitHandle.DangerousGetHandle(), handle };
                 uint result = WaitForMultipleObjects(2, handles, false, INFINITE);
@@ -225,7 +225,7 @@ internal static class ObsidianFollow
             Application.EnableVisualStyles();
             bool on=Enabled();
             string question=on ?
-                "已启用跟随启动。要关闭吗？\r\n\r\n关闭后不会再随登录启动跟随程序。当前正在运行的特效可在系统托盘中退出。" :
+                "已启用跟随启动。要关闭吗？\r\n\r\n关闭后不会再随登录启动跟随程序。当前皮肤可在齿轮设置中退出。" :
                 "安装并启用跟随启动？\r\n\r\n登录 Windows 后，跟随程序会等待你打开 Codex，再加载特效。它不会主动打开 Codex。\r\n\r\n仅影响当前用户，文件保存在\r\n" + Home + "\r\n\r\n可从开始菜单打开“Codex " + Skin.Name + " - 跟随设置”随时关闭。";
             if(MessageBox.Show(question,Title,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return 0;
             if(on)Disable();else Install();

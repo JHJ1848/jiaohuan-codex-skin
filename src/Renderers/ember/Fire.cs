@@ -1750,8 +1750,8 @@ partial class Arc
     {
         int w = sc.EditorRect.Width;
         int h = sc.EditorRect.Height;
+        if(animationsPaused){surf.Clear();return;}
         EnsureMetalStatic(surf, w, h);
-        if(animationsPaused)return;
 
         Graphics g = surf.Graphics;
         g.ResetClip();

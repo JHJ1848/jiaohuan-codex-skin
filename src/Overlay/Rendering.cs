@@ -166,6 +166,12 @@ partial class Arc
         if(runningFade&&targetFrameIntervalMs<100)targetFrameIntervalMs=8;
     }
 
+    static bool CanKeepPanel(Scene scene,Rectangle window,long epoch){
+        return scene!=null && scene.PanelOnly && scene.EditorRect.IsEmpty &&
+            scene.LayoutEpoch==epoch && scene.WinRect==window && !scene.ChatPanelRect.IsEmpty &&
+            scene.ClientRect.Contains(scene.ChatPanelRect);
+    }
+
     void RenderFrame()
     {
         Scene sc;
@@ -189,11 +195,11 @@ partial class Arc
         if(motion==null && nativeDrag && h!=IntPtr.Zero && h==activeTargetHwnd)
             MoveLayers(h,GetWindowScreenRect(h));
         if(motion!=null&&DrawMotion(h,sc,side)){previousSubmission=0;return;}
-        if(sc!=null && !sc.EditorRect.IsEmpty && h!=IntPtr.Zero)sc=Pinned(sc,h);
+        if(sc!=null && !sc.GeometryOnly && !sc.EditorRect.IsEmpty && h!=IntPtr.Zero)sc=Pinned(sc,h);
         // A newly validated pin can precede the slower transcript scan. Reuse only geometry,
         // never the old send target, work state or title while the scan is missing.
         var freshPin=position;
-        bool bridging=!waitingForChat&&sc!=null && sc.EditorRect.IsEmpty && h==lastGoodHost && live!=null &&
+        bool bridging=!waitingForChat&&sc!=null && !sc.PanelOnly && sc.EditorRect.IsEmpty && h==lastGoodHost && live!=null &&
             freshPin!=null && freshPin.Host==h && freshPin.Body!=null && freshPin.Body==cachedComposer &&
             !freshPin.BodyBox.IsEmpty && freshPin.ThreadBox.Contains(freshPin.BodyBox) &&
             Clock.Elapsed.TotalMilliseconds-freshPin.At<150 && live.WinRect==freshPin.Window;
@@ -202,12 +208,16 @@ partial class Arc
             sc.ModelRect=sc.StopRect=Rectangle.Empty;
         }
         bool detached=h!=activeTargetHwnd || !HostVisible(h) || age>6000;
+        if(sc!=null && sc.GeometryOnly && (age>1500 || sc.WinRect!=GetWindowScreenRect(h) ||
+            sc.LayoutEpoch!=Interlocked.Read(ref layoutEpoch)))detached=true;
         if(detached||!targetInForeground||motion!=null||nativeDrag)previousSubmission=0;
         if(fpsWasForeground!=targetInForeground){
             fpsWasForeground=targetInForeground;
             frameCount=0;
         }
-        if(!detached && (sc==null || sc.EditorRect.IsEmpty) && live!=null && !live.EditorRect.IsEmpty &&
+        bool panelOnly=!detached && sc!=null && sc.PanelOnly &&
+            CanKeepPanel(sc,GetWindowScreenRect(h),Interlocked.Read(ref layoutEpoch));
+        if(!panelOnly && !detached && (sc==null || sc.EditorRect.IsEmpty) && live!=null && !live.EditorRect.IsEmpty &&
            live.WinRect==GetWindowScreenRect(h) && h==lastGoodHost){
             long now=Clock.ElapsedMilliseconds;
             if(missingSince<0)missingSince=now;
@@ -217,9 +227,13 @@ partial class Arc
             }
             if(FadeOutChat(now))return;
         }
-        if(sc==null || sc.EditorRect.IsEmpty || detached)
+        if(sc==null || (sc.EditorRect.IsEmpty&&!panelOnly) || detached)
         {
-            HideAllOverlays();
+            HideAllOverlays(true);
+            if(quickMenu!=null){
+                quickMenu.Sync(null,activeTargetHwnd);
+                ArrangePanes(activeTargetHwnd);
+            }
             if (timerHighRes) { timeEndPeriod(1); timerHighRes=false; }
             frameCount=0;
             targetFrameIntervalMs = detached ? 250 : 33;
@@ -239,15 +253,22 @@ partial class Arc
         if (live==null || live.Title!=sc.Title) Interlocked.Exchange(ref lastUseMs,Clock.ElapsedMilliseconds);
         live = sc;
         if(!animationsPaused)AdvanceFire(sc,t);
-        if(quickMenu!=null){if(bridging)quickMenu.Hide();else quickMenu.Sync(sc,h);}
-        UpdateTrayState(sc);
+        if(quickMenu!=null)quickMenu.Sync(bridging||sc.GeometryOnly?null:sc,h);
+        if(panelOnly){
+            lastComposer=null;
+            if(Visible)Hide();
+            paperGoal=null;paperReady=null;
+            irisPane.HideSafe();dustPane.HideSafe();
+        }
         if(animationsPaused){
             PaintChromeAndInput(sc,side,t,false,false);
             ArrangePanes(h);ApplyMasks();
             return;
         }
-        UpdateEye(sc,t);
-        UpdateDust(sc,t);
+        if(!panelOnly){
+            UpdateEye(sc,t);
+            UpdateDust(sc,t);
+        }
 
         // Detect real state transition for restrained top-chrome copper arc + sparks (cooldown >= 1.2s)
         if (!hasObservedState)
@@ -387,7 +408,6 @@ partial class Arc
         }
 
     }
-    FxConfig pausedConfig;
     void PaintChromeAndInput(Scene sc, SidebarSnapshot side, double t,bool chromeArcActive,bool highFpsNeeded)
     {
         // 3) Top Windows menu-bar hairline + session header dark-steel copper arc theme
@@ -412,23 +432,20 @@ partial class Arc
 
         // 4) Composer dark steel frame + typing arc & sparks (zero-alloc DIBSection)
         Rectangle r = sc.EditorRect;
-        if(animationsPaused){
+        if(animationsPaused||r.IsEmpty){
             if(timerHighRes){timeEndPeriod(1);timerHighRes=false;}
-            targetFrameIntervalMs=160;
-            // Win32 keeps the last submitted plate alive until layout or material changes.
-            if(Visible&&shown!=null&&shown.EditorRect==r&&pausedConfig==Fx&&readyPlate==null&&
-               lastComposer==composerSurface&&motion==null&&GetWindowScreenRect(Handle).Location==new Point(r.X-L,r.Y-T)){
-                shown=live;return;
-            }
+            targetFrameIntervalMs=animationsPaused?160:33;
+            shown=live;
+            return;
         }
         var plate=wantedPlate;
-        if(!animationsPaused&&plate!=null&&plate!=readyPlate&&plate.W==r.Width&&plate.H==r.Height&&
+        if(plate!=null&&plate!=readyPlate&&plate.W==r.Width&&plate.H==r.Height&&
            (metalW!=r.Width+2*L||metalH!=r.Height+T+20)&&Clock.ElapsedMilliseconds<Interlocked.Read(ref burstGeometryUntil)) {
             PresentFast(sc,t);targetFrameIntervalMs=8;return;
         }
         RenderComposerInto(composerSurface, sc, t);
         var latest=position;
-        if(latest!=null && latest.Host==activeTargetHwnd && latest.BodyBox!=r){
+        if(!sc.GeometryOnly && latest!=null && latest.Host==activeTargetHwnd && latest.BodyBox!=r){
             if(latest.BodyBox.IsEmpty)scanWake.Set();
             else PresentFast(AlignScene(sc,latest),t);
             return;
@@ -442,7 +459,6 @@ partial class Arc
             lastComposer=composerSurface;
             if (!Visible) { Show(); stackDirty=true; }
             if(latest!=null && latest.BodyBox==r)RecordPin(latest);
-            if(animationsPaused){pausedConfig=Fx;shown=live;return;}
             MarkSubmission(highFpsNeeded&&targetInForeground);
             if (frameCount++ == 0) fpsStartMs = Clock.ElapsedMilliseconds;
             if (frameCount == 120)

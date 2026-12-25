@@ -16,7 +16,6 @@ partial class Arc
     static volatile bool animationsPaused;
     long railResumeAt;
     static string AnimationStateFile{get{return Path.Combine(Path.GetDirectoryName(EffectsFile),"animations.txt");}}
-    ToolStripMenuItem pauseItem;
     void ToggleAnimations(){
         SetAnimationsPaused(!animationsPaused);
         try{
@@ -26,11 +25,10 @@ partial class Arc
         catch(UnauthorizedAccessException){NotifyPauseSaveFailure();}
     }
     void NotifyPauseSaveFailure(){
-        if(tray!=null)tray.ShowBalloonTip(3000,Skin.Name,"动画开关仅本次生效，无法写入本地设置。",ToolTipIcon.Warning);
+        if(quickMenu!=null)quickMenu.Warn("动画开关仅本次生效，无法写入本地设置。");
     }
     void SetAnimationsPaused(bool paused){
         animationsPaused=paused;
-        if(pauseItem!=null)pauseItem.Text=paused?"恢复全局动画":"暂停全局动画";
         if(quickMenu!=null)quickMenu.Invalidate();
         switchMidpoint=expectHeaderUntil=0;
         PreparePanes();
@@ -39,10 +37,17 @@ partial class Arc
         lock(paperLock){paperGoal=null;paperReady=null;lastPaperPaint=previousPaperPaint=null;}
         irisPane.HideSafe();sideFirePane.HideSafe();dustPane.HideSafe();
         lastSideVersion=-1;lastSideFire=lastTopDrawSec=lastPaperDispatch=-1;
-        pausedConfig=null;frameCount=0;previousSubmission=0;
-        if(paused)sidePane.HideSafe();
+        frameCount=0;previousSubmission=0;
+        if(paused){
+            sidePane.HideSafe();
+            // The glass and rim share the animation window. Keep the separate menu usable.
+            lastComposer=null;
+            if(Visible)Hide();
+        }
         else{
-            // The native list may have moved while its overlay was paused.
+            // Reacquire the current controls on the watcher, never on the UI thread.
+            Interlocked.Exchange(ref refreshComposer,1);
+            PulseGeometry(650);
             railResumeAt=Clock.ElapsedMilliseconds;
             RebindRail();
             irisPane.Fade.Arm(railResumeAt);sideFirePane.Fade.Arm(railResumeAt);
@@ -61,10 +66,9 @@ partial class Arc
         if (Skin.LocalArt) new Thread(PaperWorker){IsBackground=true,Name="InkBase"}.Start();
         if (Skin.LocalArt) ThreadPool.QueueUserWorkItem(delegate {LoadIris();});
         Interlocked.Exchange(ref lastUseMs,Clock.ElapsedMilliseconds);
-        BuildTray();
-        try{ ApplyFx(LoadFx(EffectsFile)); }
-        catch{ tray.ShowBalloonTip(4000,"特效设置","设置文件读取失败，已保留文件并使用默认值。",ToolTipIcon.Warning); }
         quickMenu=new PhraseMenu(this);
+        try{ ApplyFx(LoadFx(EffectsFile)); }
+        catch{ quickMenu.Warn("设置读取失败，已保留原文件并使用默认值。"); }
         try{if(File.Exists(AnimationStateFile)&&File.ReadAllText(AnimationStateFile)=="paused")SetAnimationsPaused(true);}
         catch(IOException){NotifyPauseSaveFailure();}
         catch(UnauthorizedAccessException){NotifyPauseSaveFailure();}
@@ -77,102 +81,6 @@ partial class Arc
         new Thread(WatchLoop) { IsBackground = true, Name = "ArcWatch" }.Start();
         new Thread(SideTrackLoop) { IsBackground = true, Name = "ArcSideTrack" }.Start();
         new Thread(RenderLoop) { IsBackground = true, Name = "ArcRender" }.Start();
-    }
-
-    void BuildTray()
-    {
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("特效设置",null,delegate{ ShowSettings(); });
-        pauseItem=new ToolStripMenuItem("暂停全局动画",null,delegate{ToggleAnimations();});
-        menu.Items.Add(pauseItem);
-        menu.Items.Add(new ToolStripSeparator());
-
-        miPlateToggle = new ToolStripMenuItem("输入框烟玻璃", null, delegate
-        {
-            composerGlassEnabled = !composerGlassEnabled;
-            if (composerGlassEnabled && composerPlatePercent <= 0) composerPlatePercent = 45;
-            SyncTrayChecks();
-            uiWake.Set();
-        });
-
-        miPlate0 = new ToolStripMenuItem("关闭烟玻璃", null, delegate { SetComposerPlateLevel(0); });
-        miPlate25 = new ToolStripMenuItem("轻透 · 25%", null, delegate { SetComposerPlateLevel(25); });
-        miPlate45 = new ToolStripMenuItem("标准 · 45%", null, delegate { SetComposerPlateLevel(45); });
-        miPlate65 = new ToolStripMenuItem("深色 · 65%", null, delegate { SetComposerPlateLevel(65); });
-
-        miOxideToggle = new ToolStripMenuItem("输入框边缘锈迹", null, delegate
-        {
-            composerOxideEnabled = !composerOxideEnabled;
-            SyncTrayChecks();
-            uiWake.Set();
-        });
-
-        miTopChromeToggle = new ToolStripMenuItem("顶部双线流光", null, delegate
-        {
-            topChromeEnabled = !topChromeEnabled;
-            if (!topChromeEnabled) topPane.HideSafe();
-            SyncTrayChecks();
-            uiWake.Set();
-        });
-
-        menu.Items.Add(miPlateToggle);
-        menu.Items.Add(miPlate0);
-        menu.Items.Add(miPlate25);
-        menu.Items.Add(miPlate45);
-        menu.Items.Add(miPlate65);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(miOxideToggle);
-        menu.Items.Add(miTopChromeToggle);
-        var eyeButton=eyeItem=new ToolStripMenuItem("会话背景"){Checked=true,CheckOnClick=true};
-        eyeButton.Click+=delegate{ irisEnabled=eyeButton.Checked;SyncTrayChecks(); if(!irisEnabled){paperGoal=null;paperReady=null;irisPane.HideSafe();}uiWake.Set(); };
-        if (Skin.LocalArt) menu.Items.Add(eyeButton);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("退出" + Skin.Name, null, delegate { Application.Exit(); });
-
-        tray = new NotifyIcon
-        {
-            Icon = SystemIcons.Application,
-            Visible = true,
-            Text = "Codex · " + Skin.Name + " (输入框底板)",
-            ContextMenuStrip = menu
-        };
-        SyncTrayChecks();
-    }
-
-    void SetComposerPlateLevel(int pct)
-    {
-        if (pct <= 0)
-        {
-            composerGlassEnabled = false;
-            composerPlatePercent = 0;
-        }
-        else
-        {
-            composerGlassEnabled = true;
-            composerPlatePercent = pct;
-        }
-        SyncTrayChecks();
-        uiWake.Set();
-    }
-
-    void SyncTrayChecks(bool fromTray=true)
-    {
-        if (miPlateToggle == null) return;
-        miPlateToggle.Checked = composerGlassEnabled && composerPlatePercent > 0;
-        miPlate0.Checked = !composerGlassEnabled || composerPlatePercent == 0;
-        miPlate25.Checked = composerGlassEnabled && composerPlatePercent == 25;
-        miPlate45.Checked = composerGlassEnabled && composerPlatePercent == 45;
-        miPlate65.Checked = composerGlassEnabled && composerPlatePercent == 65;
-        miOxideToggle.Checked = composerOxideEnabled;
-        miTopChromeToggle.Checked = topChromeEnabled;
-        if(!fromTray)return;
-        var cfg=Fx.Copy();
-        cfg.Top.On=topChromeEnabled;
-        if(Skin.LocalArt)cfg.Eye.On=irisEnabled;
-        cfg.Glass.On=composerGlassEnabled||composerOxideEnabled;
-        cfg.Glass.Bright=composerGlassEnabled?composerPlatePercent*.01f:0;
-        cfg.Glass.Glow=composerOxideEnabled?(cfg.Glass.Glow>0?cfg.Glass.Glow:1):0;
-        Fx=cfg;
     }
 
     // ===================== Lightweight Foreground-Only Event Hooks (Zero Keyboard Hook, Zero Input Logging) =====================
@@ -403,12 +311,12 @@ partial class Arc
         base.WndProc(ref m);
     }
 
-    void HideAllOverlays()
+    void HideAllOverlays(bool keepControls=false)
     {
         waitingForChat=true;leavingChat=false;lastComposer=null;
         switchMidpoint=expectHeaderUntil=0;mainHeader="";
         nativeDrag=false;ReleaseMotion(false);eyeCarryUntil=0;
-        if(quickMenu!=null&&!quickMenu.IsDisposed)quickMenu.Hide();
+        if(!keepControls&&quickMenu!=null&&!quickMenu.IsDisposed)quickMenu.Hide();
         paperGoal=null;paperReady=null;lastPaperPaint=previousPaperPaint=null;
         irisPane.HideSafe();
         dustPane.HideSafe();
@@ -449,7 +357,6 @@ partial class Arc
             if(railTiles!=null)foreach(var item in railTiles)if(item!=null && item.Image!=null)item.Image.Dispose();
         } catch { }
         try { ComposerOxideTexture.Dispose(); } catch { }
-        try { if (tray != null) tray.Dispose(); } catch { }
 
         if (timerHighRes)
         {

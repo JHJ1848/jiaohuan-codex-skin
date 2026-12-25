@@ -153,7 +153,7 @@ partial class Arc : Form
     }
     static void ApplyMainPanel(Scene scene,Rectangle viewport){
         var panel=Rectangle.Intersect(scene.ClientRect,viewport);
-        if(panel.Width<160||!panel.Contains(scene.EditorRect))return;
+        if(panel.Width<160||(!scene.PanelOnly&&!panel.Contains(scene.EditorRect)))return;
         scene.ChatPanelRect=panel;
         int top=scene.MenuBarLineY;
         int line=panel.Top-top>12?panel.Top-1:scene.HeaderLineY;
@@ -170,8 +170,34 @@ partial class Arc : Form
     static Rectangle ReadBox(AutomationElement el) {
         try {return el==null?Rectangle.Empty:Box(el.Current.BoundingRectangle);} catch {return Rectangle.Empty;}
     }
+    // When a full UIA scan stalls, the existing position tracker can still
+    // verify the live composer. Never reuse text, activity or a send target.
+    void RecoverGeometry(IntPtr host,long now){
+        long stamp;
+        lock(gate){
+            stamp=sharedStampMs;
+            if(now-stamp<6000 && !sharedScene.GeometryOnly)return;
+        }
+        long epoch=Interlocked.Read(ref layoutEpoch);
+        var win=GetWindowScreenRect(host);
+        AutomationElement body,pane,input;
+        var editor=FindPrimaryEditor(AutomationElement.FromHandle(host),win,out body,out pane,out input);
+        if(editor.IsEmpty)return;
+        var view=ReadBox(pane);
+        if(!view.Contains(editor)||win!=GetWindowScreenRect(host)||host!=activeTargetHwnd||epoch!=Interlocked.Read(ref layoutEpoch))return;
+        var sc=new Scene{WinRect=win,ClientRect=GetClientScreenRect(host,win),EditorRect=editor,
+            DpiScale=GetWindowDpiScale(host),LayoutEpoch=epoch,GeometryOnly=true};
+        ComputeTopChromeGeometry(sc,0);
+        ApplyMainPanel(sc,view);
+        lock(gate){
+            if(stamp!=sharedStampMs||host!=activeTargetHwnd)return;
+            sharedScene=sc;sharedTarget=host;sharedStampMs=Clock.ElapsedMilliseconds;
+        }
+        uiWake.Set();scanWake.Set();
+    }
     void FollowLoop() {
         double due=0,start=0,effortAt=0,threadAt=0,scanAt=0;
+        long nextRecovery=0;
         int n=0;
         Rectangle dragObserved=Rectangle.Empty;
         AutomationElement prevButton=null;
@@ -183,6 +209,11 @@ partial class Arc : Form
                 Rectangle actual=GetWindowScreenRect(h);
                 if(actual!=dragObserved){dragObserved=actual;QueueFollow();}
                 due=0;n=0;timer.Until(SideTrackIntervalMs);continue;
+            }
+            long checkAt=Clock.ElapsedMilliseconds;
+            if(targetInForeground&&checkAt>=nextRecovery&&HostVisible(h)){
+                nextRecovery=checkAt+1000;
+                try{RecoverGeometry(h,checkAt);}catch(Exception){scanWake.Set();}
             }
             var body=cachedComposer;
             if(h==IntPtr.Zero || h!=cachedUiaHwnd || !HostVisible(h) || body==null){

@@ -8,11 +8,11 @@ Animated skins for the **Codex desktop app on Windows**. The first skin, **Ember
 
 ![Ember preview showing active conversations, a dark glass composer and a fine red lightning arc](docs/ember.png)
 
-*Offline rendering with sample conversations. The current tray and settings UI is in Chinese.*
+*Offline rendering with sample conversations. The settings UI is in Chinese.*
 
 ## What changes when you work
 
-- **Typing** triggers short arcs along the edge of the composer. Adjust the glass opacity or turn off the weathered metal texture from the tray.
+- **Typing** triggers short arcs along the edge of the composer. Adjust the glass opacity or turn off the weathered metal texture in settings.
 - **Running tasks** light up their own rows in the sidebar, including background conversations. The eight most recent visible chats get progressively subtler borders.
 - **Flames** respond to the effort level shown in Codex and the elapsed time of the current task. They do not measure the model’s internal reasoning.
 - **Quick phrases** live next to the composer. Open **常用语**, select **＋** to add a phrase, or choose **编辑** to edit it. **Clicking a phrase submits it to the active conversation.** The list starts empty.
@@ -27,8 +27,8 @@ If you have a built ZIP, extract the **entire folder**. If you cloned this repos
 | --- | --- |
 | Try it once | Run `LaunchCodex.exe`. Keep the adjacent files together. |
 | Follow Codex automatically | Run `Setup.exe` and confirm. A helper starts at Windows sign-in and waits for you to open Codex. |
-| Adjust effects | Right-click the **暗红余烬** tray icon. |
-| Stop for this session | Choose **退出暗红余烬** in the tray. |
+| Adjust effects | Click the gear by the composer. The adjacent button toggles animation and composer styling. Both controls stay near the bottom of the window when the composer is unavailable. |
+| Stop for this session | Choose **退出皮肤** in settings. |
 | Disable automatic startup | Open **Codex 暗红余烬 - 跟随设置** in the Start menu and confirm. |
 
 The optional `theme.txt` contains a black color preset. Import it separately if your Codex version supports theme codes. Running the overlay does not change your saved colors.
@@ -63,7 +63,7 @@ Updates to Codex can change control names or layout. If effects are missing, bri
 
 ## Remove
 
-Disable automatic startup first, then exit the tray utility. Portable users can delete the extracted folder. Installed files live under `%LOCALAPPDATA%\CodexObsidian`. Check for an older installation there before deleting files. Remove the settings shortcut from the Start menu if needed. Saved phrases are kept separately.
+Disable automatic startup first, then exit the skin. Portable users can delete the extracted folder. Installed files live under `%LOCALAPPDATA%\CodexObsidian`. Check for an older installation there before deleting files. Remove the settings shortcut from the Start menu if needed. Saved phrases are kept separately.
 
 ## Contributing
 

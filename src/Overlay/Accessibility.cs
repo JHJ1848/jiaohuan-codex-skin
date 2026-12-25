@@ -109,9 +109,11 @@ partial class Arc
 
     static void NotifySidebarClickOrDragEnd()
     {
+        bool dragging=sideDragActive;
         sideDragActive = false;
         Interlocked.Exchange(ref sideRefreshRequested, 1);
-        ExtendSidebarScrollWindow(240);
+        // A plain row click must not substitute a rounded thumb for native geometry.
+        if(dragging)ExtendSidebarScrollWindow(240);
         sideTrackWake.Set();
         scanWake.Set();
         uiWake.Set();
@@ -190,6 +192,8 @@ partial class Arc
         }
     }
 
+    // Keep a separate UIA identity across composer remounts, never its old geometry.
+    static AutomationElement primaryTranscript;
     static void ClearUiaCache()
     {
         UnsubscribeEdit();
@@ -205,6 +209,7 @@ partial class Arc
         cachedComposer = null;position=null;threadPane=null;effortButton=null;
         cachedHeaderElement = null;
         cachedHeaderParent = null;
+        primaryTranscript=null;
         cachedUiaHwnd = IntPtr.Zero;
         cachedMenuBarLayoutEpoch = -1;
         cachedMenuBarBottom = 0;
@@ -319,6 +324,21 @@ partial class Arc
         }
 
         cachedComposer=null;threadPane=null;effortButton=null;
+        AutomationElement body,pane,input;
+        var bounds=FindPrimaryEditor(root,winRect,out body,out pane,out input);
+        if(!bounds.IsEmpty){
+            SubscribeEdit(input);
+            primaryTranscript=threadPane=pane;
+            cachedUiaHwnd=hwnd;
+            cachedComposer=body;
+            PulseGeometry(800);
+        }
+        return bounds;
+    }
+
+    static Rectangle FindPrimaryEditor(AutomationElement root,Rectangle winRect,
+        out AutomationElement body,out AutomationElement pane,out AutomationElement input){
+        body=pane=input=null;
         var edits = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
         foreach (AutomationElement edit in edits)
         {
@@ -338,11 +358,7 @@ partial class Arc
                     {
                         var paneRect=ReadBox(viewport);
                         if(!paneRect.Contains(r))break;
-                        SubscribeEdit(edit);
-                        threadPane=viewport;
-                        cachedUiaHwnd=hwnd;
-                        cachedComposer=e;
-                        PulseGeometry(800);
+                        body=e;pane=viewport;input=edit;
                         return r;
                     }
                 }
@@ -1013,6 +1029,18 @@ partial class Arc
         }
     }
 
+    static Rectangle ReadPrimaryTranscript(IntPtr host,Rectangle client){
+        var pane=primaryTranscript;
+        if(pane==null||host!=cachedUiaHwnd)return Rectangle.Empty;
+        try{
+            var current=pane.GetUpdatedCache(PopupQuery).Cached;
+            if(current.IsOffscreen||!current.ClassName.Contains("thread-scroll-container"))return Rectangle.Empty;
+            var bounds=Box(current.BoundingRectangle);
+            if(bounds.Width>=160&&bounds.Height>0&&client.Contains(bounds))return bounds;
+        }catch(ElementNotAvailableException){primaryTranscript=null;}
+        return Rectangle.Empty;
+    }
+
     static Scene Scan(IntPtr hwnd, Scene prevScene, long startSideEpoch, long startLayoutEpoch, bool allowSidebarScan)
     {
         var sc = new Scene();
@@ -1029,8 +1057,12 @@ partial class Arc
         if (root == null) return sc;
 
         Rectangle editor = LocateComposer(hwnd, root, winRect);
-        if (editor.IsEmpty) return sc;
+        Rectangle transcript = editor.IsEmpty ? ReadPrimaryTranscript(hwnd,sc.ClientRect) : Rectangle.Empty;
+        if (editor.IsEmpty && transcript.IsEmpty) return sc;
         sc.EditorRect = editor;
+        sc.PanelOnly = editor.IsEmpty;
+        // The rail needs a horizontal boundary, never a synthetic input target.
+        Rectangle anchor = sc.PanelOnly ? transcript : editor;
 
         ReadTimes();
 
@@ -1040,7 +1072,7 @@ partial class Arc
         // Abort early if layout changed mid-scan
         if (Interlocked.Read(ref layoutEpoch) != startLayoutEpoch) return null;
 
-        bool hasSidebarSpace = editor.Left > client.Left + (int)(150 * scale);
+        bool hasSidebarSpace = anchor.Left > client.Left + (int)(150 * scale);
 
         // Detect top menu bar bottom ONLY once per layoutEpoch (zero repeated tree traversal!)
         int menuBarBottom = cachedMenuBarBottom;
@@ -1066,7 +1098,7 @@ partial class Arc
 
         bool composerRead=false,actionPresent=false,steer=false;
         // 1) Scan composer controls (scoped strictly to cachedComposer -> skips entire chat history!)
-        if (cachedComposer != null)
+        if (!sc.PanelOnly && cachedComposer != null)
         {
             try
             {
@@ -1109,12 +1141,13 @@ partial class Arc
         }
 
         // 2) Fast path O(1) header check via cached header element or its narrow parent container
-        int sidebarRightEstimate = hasSidebarSpace ? editor.Left - (int)(10 * scale) : client.Left;
+        int sidebarRightEstimate = hasSidebarSpace ? anchor.Left - (int)(10 * scale) : client.Left;
         AutomationElementCollection rootButtons = null;
-
-        var transcript=ReadBox(threadPane);
-        if(!transcript.Contains(editor)){sc.EditorRect=Rectangle.Empty;return sc;}
-        int titleMin=transcript.IsEmpty?editor.Left-(int)(44*scale):transcript.Left-3;
+        if(!sc.PanelOnly){
+            transcript=ReadBox(threadPane);
+            if(!transcript.Contains(editor)){sc.EditorRect=Rectangle.Empty;return sc;}
+        }
+        int titleMin=transcript.Left-3;
         int titleMax=transcript.IsEmpty?client.Right:transcript.Right+3;
         int titleBottom=transcript.IsEmpty?client.Top+(int)(125*scale):transcript.Top+3;
         bool headerFound = false;
@@ -1235,16 +1268,16 @@ partial class Arc
         // Compute chat panel rect & top chrome geometry before sidebar clip refinement
         Rectangle sbBox=Rectangle.Empty;
         {
-            if (cachedSidebarContainer != null && IsCachedSidebarContainerValid(cachedSidebarContainer, client, editor, scale, out sbBox))
+            if (cachedSidebarContainer != null && IsCachedSidebarContainerValid(cachedSidebarContainer, client, anchor, scale, out sbBox))
             {
-                if (sbBox.Right > sidebarRightEstimate - (int)(40 * scale) && sbBox.Right <= editor.Left + (int)(12 * scale))
+                if (sbBox.Right > sidebarRightEstimate - (int)(40 * scale) && sbBox.Right <= anchor.Left + (int)(12 * scale))
                 {
                     sidebarRightEstimate = sbBox.Right;
                 }
             }
         }
 
-        int panelLeft = hasSidebarSpace ? Math.Max(client.Left, Math.Min(editor.Left - (int)(10 * scale), sidebarRightEstimate)) : client.Left;
+        int panelLeft = hasSidebarSpace ? Math.Max(client.Left, Math.Min(anchor.Left - (int)(10 * scale), sidebarRightEstimate)) : client.Left;
         sc.ChatPanelRect = Rectangle.FromLTRB(panelLeft, client.Top, client.Right, client.Bottom);
         ComputeTopChromeGeometry(sc, menuBarBottom);
 
@@ -1254,7 +1287,7 @@ partial class Arc
             sc.ChatPanelRect = Rectangle.FromLTRB(panelLeft, panelTop, client.Right, client.Bottom);
         }
 
-        if(!transcript.IsEmpty && transcript.Contains(editor))ApplyMainPanel(sc,transcript);
+        ApplyMainPanel(sc,transcript);
         // Sidebar zone for lightweight mouse wheel hit-testing
         if (hasSidebarSpace)
         {
@@ -1304,7 +1337,7 @@ partial class Arc
                         sideButtons,
                         winRect,
                         client,
-                        editor,
+                        anchor,
                         panelLeft,
                         sc.MenuBarLineY,
                         scale,

@@ -4,8 +4,8 @@
     param([switch]$VerifyOnly)
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
-    $revision = 'eadd756a34a33cda4689f50719a7f66442b9111b'
-    $digest = '5097CDF42D17EE53E3F01C29CFB8AC06FDE59234CCDAA1D2B79BDA0DD02FCEBB'
+    $revision = '47c1b55f7ddf26c8156157d239fe1cf479759994'
+    $digest = '7F192239AC0E7B76D79D658F6339A0F6FF71B845650083655D0FE6A30D812C7F'
     $target = Join-Path $env:LOCALAPPDATA 'CodexObsidian'
     $binary = Join-Path $target 'CodexGlass.exe'
     $runtime = @('CodexGlass.exe','flame.bin','oxide.png')

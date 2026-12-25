@@ -49,8 +49,8 @@ Move-Item -LiteralPath "$build\flame.next" -Destination "$out\flame.bin" -Force
 $config = Join-Path $build 'Skin.g.cs'
 $runtime = ($files | ForEach-Object {'"' + $_ + '"'}) -join ', '
 @"
-[assembly: System.Reflection.AssemblyVersion("0.0.3.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.0.3.0")]
+[assembly: System.Reflection.AssemblyVersion("0.0.4.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.0.4.0")]
 internal static class Skin {
     public const string Name = "$($spec.name)";
     public const int Accent = unchecked((int)0xFF$($spec.accent.Substring(1)));
